@@ -87,8 +87,12 @@ class Settings(BaseSettings):
     def logcat_dir(self) -> Path:
         return self.data_dir / "logcat"
 
+    @property
+    def media_dir(self) -> Path:
+        return self.data_dir / "media"
+
     def ensure_dirs(self) -> None:
-        for path in (self.data_dir, self.upload_dir, self.logcat_dir):
+        for path in (self.data_dir, self.upload_dir, self.logcat_dir, self.media_dir):
             path.mkdir(parents=True, exist_ok=True)
 
 

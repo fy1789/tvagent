@@ -95,10 +95,11 @@ ssh my-debian2 "cd /opt/tvagent && sed -i 's/^TVAGENT_LOGCAT_FILTER=.*/TVAGENT_L
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
+| `TZ` | `Asia/Shanghai` | 容器时区（镜像内置 `tzdata`），影响定时待机、logcat 归档命名与限流提示时间 |
 | `TVAGENT_UPLOAD_TTL_HOURS` | 24 | 没有任务引用的上传 APK 保留时长，过期由 worker 清理 |
 | `TVAGENT_SLEEP_AT` | 空 | 每天待机时间 `HH:MM`。只能待机，不能远程唤醒 |
 
-`PUT /api/schedule` 可以在不改 `.env` 的情况下调整待机时间，但只存在内存里，容器重启后回到环境变量的值。
+`PUT /api/schedule` 可以在不改 `.env` 的情况下调整待机时间，并持久化到 SQLite `kv` 表（容器重启后保持生效；从未通过接口设置时回退 `TVAGENT_SLEEP_AT`）。
 
 ## 常用操作
 

@@ -76,13 +76,13 @@ Web UI 默认**不自动刷新**，点按钮才抓一次，并且总是带 `fres
 
 ### `GET /api/apps`
 
-只列第三方应用（`pm list packages -3`），按 label 排序。
+只列第三方应用（`pm list packages -3`），并结合 `pm list packages -3 -d` 标出停用状态，按 label 排序。
 
 ```json
 {
   "apps": [
-    { "package": "app.orchard.tv", "label": "Aerial" },
-    { "package": "com.hunantv.market", "label": "芒果TV" }
+    { "package": "app.orchard.tv", "label": "Aerial", "version": "1.2.3", "disabled": false },
+    { "package": "com.hunantv.market", "label": "芒果TV", "version": "5.0.1", "disabled": false }
   ],
   "total": 19,
   "missing_labels": 0
@@ -179,7 +179,7 @@ data: {"kind":"device.online","ts":1762598400.1,"state":{...}}
 
 `{"kind": "video", "src": "http://.../a.mp4"}`
 
-`src` 可以是 http(s) URL，也可以是容器内已存在的本地路径（会先 `push` 到 `/sdcard/Download/tvagent/`）。
+`src` 可以是 http(s) URL，也可以是受控目录（`/data/media` 或 `/data/uploads`，允许传相对于 `/data/media` 的路径）下已存在的本地文件（会先 `push` 到 `/sdcard/Download/tvagent/`）。任意越界本地路径或 `file://` URI 会直接返回 400。
 
 `kind=image|url` 目前返回 **501**：本固件只有框架桩接收方，需要先装展示端 APK。
 
@@ -197,7 +197,7 @@ data: {"kind":"device.online","ts":1762598400.1,"state":{...}}
 
 ### `GET /api/diagnose`
 
-逐层检查，随时可调。
+逐层检查，随时可调。当连接正常时还会检查系统安装器（`VERIFIER_PACKAGES`）是否处于异常禁用状态。
 
 ```json
 {
@@ -205,6 +205,7 @@ data: {"kind":"device.online","ts":1762598400.1,"state":{...}}
   "verdict": "端口通但 adb 状态是 unknown，连接已失效需要重绑",
   "hint": "修复会重新 connect 并尝试切回 5555",
   "can_repair": true,
+  "verifier_disabled": [],
   "checks": [
     {"key": "adb_server",  "label": "宿主 adb server", "ok": true,  "detail": "127.0.0.1:5037"},
     {"key": "device_port", "label": "设备端口",        "ok": true,  "detail": "192.168.31.79:5555"},
@@ -240,6 +241,20 @@ data: {"kind":"device.online","ts":1762598400.1,"state":{...}}
 **不自己实现恢复逻辑的原因**：容器里重写一遍 mDNS 发现 + `tcpip` 切换，就等于有两个进程抢着改同一台设备的端口——正是当前架构刻意避免的失败模式。所以这里只做「诊断 + 代跑宿主脚本」，能力边界没有扩大。
 
 `can_repair=false` 时（adb server 挂了）调用会返回 500，因为脚本本身也依赖那个 server。
+
+### `POST /api/repair/verifier`
+
+一键重新启用处于异常禁用状态的系统安装器（`VERIFIER_PACKAGES`），返回恢复结果与最新诊断信息。
+
+```json
+{
+  "ok": true,
+  "restored": ["com.android.packageinstaller"],
+  "remaining_disabled": [],
+  "results": [{"package": "com.android.packageinstaller", "ok": true, "output": "..."}],
+  "diagnosis": { "...": "同 /api/diagnose" }
+}
+```
 
 ## 更新订阅
 
@@ -284,7 +299,7 @@ data: {"kind":"device.online","ts":1762598400.1,"state":{...}}
 {"sleep_at": "23:30"}
 ```
 
-`PUT` 接受 `{"sleep_at": "HH:MM"}`，空字符串表示关闭。到点只发一次 SLEEP，同一天不重复。配置存内存，容器重启后回到 `TVAGENT_SLEEP_AT` 的值；电视待机后断 Wi-Fi，**无法远程唤醒**。
+`PUT` 接受 `{"sleep_at": "HH:MM"}`，空字符串表示关闭。到点只发一次 SLEEP，同一天不重复。配置与当日执行记录持久化在 SQLite `kv` 表中（未设置时回退 `TVAGENT_SLEEP_AT`），容器重启不丢失；电视待机后断 Wi-Fi，**无法远程唤醒**。
 
 ### `GET /api/sources`
 

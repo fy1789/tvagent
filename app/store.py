@@ -70,6 +70,12 @@ CREATE TABLE IF NOT EXISTS transfers (
     warning TEXT,
     attempts INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS kv (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -374,6 +380,21 @@ class Store:
             "SELECT package, version_name FROM apps WHERE version_name IS NOT NULL"
         )
         return {row["package"]: row["version_name"] for row in rows}
+
+    # -- kv ----------------------------------------------------------------
+    async def get_kv(self, key: str) -> str | None:
+        rows = await self._read("SELECT value FROM kv WHERE key=?", (key,))
+        return str(rows[0]["value"]) if rows else None
+
+    async def set_kv(self, key: str, value: str) -> None:
+        await self._write(
+            "INSERT INTO kv(key, value, updated_at) VALUES (?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (key, value, time.time()),
+        )
+
+    async def delete_kv(self, key: str) -> None:
+        await self._write("DELETE FROM kv WHERE key=?", (key,))
 
     # -- plumbing ----------------------------------------------------------
     async def _write(self, sql: str, params: tuple) -> int:

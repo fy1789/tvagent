@@ -152,7 +152,7 @@ async def _sleep_worker(ctx: Ctx) -> None:
 
     It cannot wake it again: standby drops Wi-Fi and adb goes with it.
     """
-    last_day = ""
+    last_day = (await ctx.store.get_kv("sleep_last_day")) or ""
     while True:
         await asyncio.sleep(20)
         target = ctx.settings.sleep_at.strip()
@@ -171,10 +171,31 @@ async def _sleep_worker(ctx: Ctx) -> None:
         try:
             await ctx.controller.screen(False)
             last_day = today
+            await ctx.store.set_kv("sleep_last_day", today)
             await ctx.store.add_event("device.sleep", {"at": time.time(), "schedule": target})
             log.info("scheduled sleep at %s", target)
         except Exception as exc:  # noqa: BLE001 - retry on the next tick
             log.warning("scheduled sleep failed: %s", exc)
+
+
+async def _verifier_watch(ctx: Ctx) -> None:
+    """Check whether TCL verifier packages were left disabled when the TV comes online."""
+    queue = ctx.probe.subscribe()
+    try:
+        while True:
+            event = await queue.get()
+            if event.get("kind") != "device.online":
+                continue
+            try:
+                disabled = await ctx.deployer.disabled_verifiers()
+            except Exception as exc:  # noqa: BLE001 - best-effort online check
+                log.debug("verifier online check skipped: %s", exc)
+                continue
+            if disabled:
+                log.warning("stock installer left disabled on TV: %s", ", ".join(disabled))
+                await ctx.store.add_event("verifier.disabled", {"packages": disabled})
+    finally:
+        ctx.probe.unsubscribe(queue)
 
 
 @asynccontextmanager
@@ -188,6 +209,9 @@ async def lifespan(app: FastAPI):
     store = Store(settings.data_dir / "state.db")
     await store.open()
     await store.recover_running()
+    saved_sleep_at = await store.get_kv("sleep_at")
+    if saved_sleep_at is not None:
+        settings.sleep_at = saved_sleep_at
 
     adb = AdbClient(settings)
     probe = Probe(settings, adb)
@@ -206,7 +230,7 @@ async def lifespan(app: FastAPI):
         logcat=logcat,
         labels=Labels(settings, adb, probe, store),
         updater=updater,
-        repairer=Repairer(settings, adb, probe),
+        repairer=Repairer(settings, adb, probe, deployer),
         apps=AppManager(settings, adb, probe, store),
         store=store,
     )
@@ -214,6 +238,7 @@ async def lifespan(app: FastAPI):
     wakeup = asyncio.Event()
     app.state.queue_wakeup = wakeup
 
+    verifier_watch = asyncio.create_task(_verifier_watch(ctx), name="verifier_watch")
     await probe.start()
     await logcat.start()
     await updater.start()
@@ -227,7 +252,8 @@ async def lifespan(app: FastAPI):
         warmup.cancel()
         worker.cancel()
         sleeper.cancel()
-        await asyncio.gather(warmup, worker, sleeper, return_exceptions=True)
+        verifier_watch.cancel()
+        await asyncio.gather(warmup, worker, sleeper, verifier_watch, return_exceptions=True)
         await updater.stop()
         await logcat.stop()
         await probe.stop()

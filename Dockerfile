@@ -4,15 +4,16 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     HOME=/data \
+    TZ=Asia/Shanghai \
     TVAGENT_ADB_BIN=/opt/platform-tools/adb
 
 WORKDIR /app
 
 # aapt reads application labels out of pulled APKs; there is no adb-only way to
 # resolve a label from a resource id. openssh-client is for delegating repair to
-# the host's tv_connect.sh.
+# the host's tv_connect.sh. tzdata ensures TZ controls local time in schedules and logs.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends aapt openssh-client \
+    && apt-get install -y --no-install-recommends aapt openssh-client tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

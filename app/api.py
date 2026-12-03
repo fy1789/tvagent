@@ -154,8 +154,14 @@ async def apps(c: Ctx = Depends(ctx)) -> dict[str, Any]:
     """
     installed = await c.observer.apps()
     labels = await c.store.app_labels()
+    versions = await c.store.app_versions()
     items = [
-        {"package": item["package"], "label": labels.get(item["package"])}
+        {
+            "package": item["package"],
+            "label": labels.get(item["package"]),
+            "version": versions.get(item["package"]),
+            "disabled": bool(item.get("disabled", False)),
+        }
         for item in installed
     ]
     items.sort(key=lambda item: (item["label"] or "~").lower())
@@ -355,6 +361,7 @@ async def put_schedule(body: ScheduleIn, c: Ctx = Depends(ctx)) -> dict[str, Any
             raise HTTPException(400, "sleep_at must be HH:MM")
         value = f"{hour:02d}:{minute:02d}"
     c.settings.sleep_at = value
+    await c.store.set_kv("sleep_at", value)
     return {"sleep_at": value}
 
 
@@ -368,6 +375,14 @@ async def diagnose(c: Ctx = Depends(ctx)) -> dict[str, Any]:
 async def repair(c: Ctx = Depends(ctx)) -> dict[str, Any]:
     """Delegate to the host's tv_connect.sh, then re-diagnose."""
     return await c.repairer.repair()
+
+
+@router.post("/repair/verifier")
+async def repair_verifier(c: Ctx = Depends(ctx)) -> dict[str, Any]:
+    """Re-enable stock installer packages left disabled on the TV."""
+    result = await c.deployer.restore_verifiers()
+    diagnosis = await c.repairer.diagnose()
+    return {**result, "diagnosis": diagnosis}
 
 
 # -- update sources --------------------------------------------------------

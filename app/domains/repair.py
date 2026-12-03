@@ -17,6 +17,7 @@ from typing import Any
 
 from ..adblink import AdbClient, Probe
 from ..config import Settings
+from .deploy import Deployer
 
 SSH_OPTS = [
     "-o",
@@ -33,10 +34,17 @@ SSH_OPTS = [
 
 
 class Repairer:
-    def __init__(self, settings: Settings, adb: AdbClient, probe: Probe) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        adb: AdbClient,
+        probe: Probe,
+        deployer: Deployer | None = None,
+    ) -> None:
         self._s = settings
         self._adb = adb
         self._probe = probe
+        self._deployer = deployer
 
     async def _port_open(self) -> bool:
         try:
@@ -88,31 +96,65 @@ class Repairer:
             hint = ""
             can_repair = False
 
+        checks: list[dict[str, Any]] = [
+            {
+                "key": "adb_server",
+                "label": "宿主 adb server",
+                "ok": server_ok,
+                "detail": f"{self._s.adb_server_host}:{self._s.adb_server_port}",
+            },
+            {
+                "key": "device_port",
+                "label": "设备端口",
+                "ok": port_ok,
+                "detail": f"{self._s.device_ip}:{self._s.device_port}",
+            },
+            {
+                "key": "adb_state",
+                "label": "adb 连接状态",
+                "ok": adb_state == "device",
+                "detail": adb_state,
+            },
+        ]
+
+        verifier_disabled: list[str] = []
+        if healthy and self._deployer is not None:
+            try:
+                verifier_disabled = await self._deployer.disabled_verifiers()
+                checks.append(
+                    {
+                        "key": "verifier",
+                        "label": "系统安装器",
+                        "ok": not verifier_disabled,
+                        "detail": (
+                            f"已禁用: {', '.join(verifier_disabled)}"
+                            if verifier_disabled
+                            else "已启用"
+                        ),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - best-effort check
+                checks.append(
+                    {
+                        "key": "verifier",
+                        "label": "系统安装器",
+                        "ok": False,
+                        "detail": f"检查失败: {str(exc)[:120]}",
+                    }
+                )
+
+        if verifier_disabled:
+            healthy = False
+            verdict = f"系统安装器处于禁用状态（{', '.join(verifier_disabled)}），电视端无法自行安装应用"
+            hint = "点击「恢复安装器」一键重新启用"
+
         return {
             "healthy": healthy,
             "verdict": verdict,
             "hint": hint,
             "can_repair": can_repair,
-            "checks": [
-                {
-                    "key": "adb_server",
-                    "label": "宿主 adb server",
-                    "ok": server_ok,
-                    "detail": f"{self._s.adb_server_host}:{self._s.adb_server_port}",
-                },
-                {
-                    "key": "device_port",
-                    "label": "设备端口",
-                    "ok": port_ok,
-                    "detail": f"{self._s.device_ip}:{self._s.device_port}",
-                },
-                {
-                    "key": "adb_state",
-                    "label": "adb 连接状态",
-                    "ok": adb_state == "device",
-                    "detail": adb_state,
-                },
-            ],
+            "verifier_disabled": verifier_disabled,
+            "checks": checks,
         }
 
     async def repair(self) -> dict[str, Any]:

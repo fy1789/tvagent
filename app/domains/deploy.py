@@ -56,6 +56,11 @@ class Deployer:
         self._s = settings
         self._adb = adb
         self._probe = probe
+        self._installing = False
+
+    @property
+    def installing(self) -> bool:
+        return self._installing
 
     async def install_standard(self, apk: Path) -> dict[str, Any]:
         self._probe.require_online()
@@ -96,7 +101,45 @@ class Deployer:
 
     async def _is_disabled(self, pkg: str) -> bool:
         raw = await self._adb.shell("pm list packages -d", timeout=20)
-        return f"package:{pkg}" in raw
+        disabled = {
+            line.removeprefix("package:").strip()
+            for line in raw.splitlines()
+            if line.startswith("package:")
+        }
+        return pkg in disabled
+
+    async def disabled_verifiers(self) -> list[str]:
+        """Return installed VERIFIER_PACKAGES currently disabled on the TV."""
+        if self._installing:
+            return []
+        self._probe.require_online()
+        raw = await self._adb.shell("pm list packages -d", timeout=20)
+        disabled = {
+            line.removeprefix("package:").strip()
+            for line in raw.splitlines()
+            if line.startswith("package:")
+        }
+        return [pkg for pkg in VERIFIER_PACKAGES if pkg in disabled]
+
+    async def restore_verifiers(self) -> dict[str, Any]:
+        """Re-enable any VERIFIER_PACKAGES left disabled on the TV."""
+        self._probe.require_online()
+        targets = await self.disabled_verifiers()
+        results: list[dict[str, Any]] = []
+        for pkg in targets:
+            out = await self._adb.run(
+                ["shell", f"pm enable {quote_arg(pkg)}"], timeout=20, check=False
+            )
+            text = out.decode("utf-8", "replace").strip()
+            ok = "Error" not in text and "Exception" not in text
+            results.append({"package": pkg, "ok": ok, "output": text[:200]})
+        remaining = await self.disabled_verifiers()
+        return {
+            "ok": not remaining and all(item["ok"] for item in results),
+            "restored": [item["package"] for item in results if item["ok"]],
+            "remaining_disabled": remaining,
+            "results": results,
+        }
 
     async def install(self, apk: Path) -> dict[str, Any]:
         """Install an APK, temporarily unbinding the TCL verifier.
@@ -115,6 +158,7 @@ class Deployer:
             was_disabled = await self._is_disabled(verifier)
             steps.append({"step": "probe", "verifier": verifier, "already_disabled": was_disabled})
 
+        self._installing = True
         try:
             if verifier and not was_disabled:
                 await self._adb.shell(f"pm disable-user {quote_arg(verifier)}", timeout=20)
@@ -134,8 +178,11 @@ class Deployer:
                     f"install rejected: {failure.group(1) if failure else text[:200]}"
                 )
         finally:
-            if verifier and not was_disabled:
-                warning = await self._restore(verifier, steps)
+            try:
+                if verifier and not was_disabled:
+                    warning = await self._restore(verifier, steps)
+            finally:
+                self._installing = False
 
         result: dict[str, Any] = {"ok": True, "steps": steps, "degraded": warning is not None}
         if warning:

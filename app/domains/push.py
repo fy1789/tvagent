@@ -44,17 +44,39 @@ class Pusher:
             "Install the display-end APK first."
         )
 
+    def _resolve_local_file(self, src: str) -> Path:
+        allowed_roots = (self._s.media_dir.resolve(), self._s.upload_dir.resolve())
+        candidate = Path(src)
+        if not candidate.is_absolute():
+            candidate = self._s.media_dir / candidate
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError("local file does not exist") from exc
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            raise ValueError("local file must reside inside the media or upload directory")
+        if not resolved.is_file():
+            raise ValueError("local path must be a regular file")
+        return resolved
+
     async def _video(self, src: str) -> dict[str, Any]:
-        target = src
-        local = Path(src)
-        if not src.startswith(("http://", "https://")) and local.is_file():
+        raw = src.strip()
+        if not raw:
+            raise ValueError("src is required")
+
+        parsed = urlparse(raw)
+        if parsed.scheme in ("http", "https"):
+            if not parsed.netloc:
+                raise ValueError("src must be a valid http(s) URL")
+            target = raw
+        elif parsed.scheme and not (len(parsed.scheme) == 1 and raw[1:2] == ":"):
+            raise ValueError("src must be an http(s) URL or a local file in media/uploads")
+        else:
+            local = self._resolve_local_file(raw)
             await self._adb.shell(f"mkdir -p {REMOTE_DIR}", timeout=20)
             remote = f"{REMOTE_DIR}/{local.name}"
             await self._adb.run(["push", str(local), remote], timeout=self._s.long_timeout)
             target = f"file://{remote}"
-
-        if urlparse(target).scheme not in ("http", "https", "file"):
-            raise ValueError("src must be an http(s) URL or an existing local file")
 
         await self._adb.shell(
             "am start -a android.intent.action.VIEW "

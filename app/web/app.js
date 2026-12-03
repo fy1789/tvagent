@@ -7,7 +7,7 @@ if (incoming) {
   const rest = params.toString();
   history.replaceState(null, "", location.pathname + (rest ? `?${rest}` : ""));
 }
-const token = localStorage.getItem("tvagent.token") || "";
+let token = localStorage.getItem("tvagent.token") || "";
 
 const $ = (id) => document.getElementById(id);
 
@@ -26,11 +26,38 @@ function withToken(url) {
   return u.toString();
 }
 
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+function handleUnauthorized() {
+  localStorage.removeItem("tvagent.token");
+  token = "";
+  stopStatusRefresh();
+  statusEvents?.close();
+  statusEvents = null;
+  clearTimeout(jobsTimer);
+  clearTimeout(logTimer);
+  clearTimeout(trackTimer);
+  clearTimeout(rateTimer);
+  showGate();
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(withToken(path), {
-    ...options,
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+  const headers = authHeaders({
+    ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...(options.headers || {}),
   });
+  const res = await fetch(path, {
+    ...options,
+    headers,
+  });
+  if (res.status === 401) {
+    handleUnauthorized();
+    throw new Error("访问令牌无效或已过期，请重新认证");
+  }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.detail || `${res.status} ${res.statusText}`);
@@ -292,7 +319,13 @@ async function grabShot() {
   btn.textContent = "截取中…";
 
   try {
-    const res = await fetch(withToken(`/api/screenshot?fresh=1&t=${Date.now()}`));
+    const res = await fetch(`/api/screenshot?fresh=1&t=${Date.now()}`, {
+      headers: authHeaders(),
+    });
+    if (res.status === 401) {
+      handleUnauthorized();
+      throw new Error("访问令牌无效或已过期，请重新认证");
+    }
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.detail || `HTTP ${res.status}`);
@@ -380,14 +413,27 @@ async function loadApps() {
     $("appCount").textContent = apps.length ? `${apps.length} 个` : "";
     const list = $("appList");
     list.innerHTML = "";
-    apps.forEach(({ package: pkg, label }) => {
+    apps.forEach(({ package: pkg, label, version, disabled }) => {
       const card = document.createElement("div");
-      card.className = "app-card";
+      card.className = `app-card${disabled ? " is-disabled" : ""}`;
 
       const main = document.createElement("button");
       main.className = "key app";
-      main.textContent = label || pkg;
-      main.title = pkg;
+      const title = document.createElement("span");
+      title.className = "app-title";
+      title.textContent = label || pkg;
+      main.appendChild(title);
+      if (disabled || version) {
+        const sub = document.createElement("span");
+        sub.className = "app-sub";
+        const parts = [];
+        if (version) parts.push(`v${version}`);
+        if (disabled) parts.push("已停用");
+        sub.textContent = parts.join(" · ");
+        main.appendChild(sub);
+      }
+      main.title = disabled ? `${pkg}（已停用）` : pkg;
+      main.disabled = !!disabled;
       main.addEventListener("click", async () => {
         try {
           await api("/api/launch", { method: "POST", body: JSON.stringify({ package: pkg }) });
@@ -404,7 +450,7 @@ async function loadApps() {
       more.setAttribute("aria-label", `对 ${label || pkg} 执行操作`);
       more.addEventListener("click", (event) => {
         event.stopPropagation();
-        toggleAppMenu(card, pkg, label);
+        toggleAppMenu(card, pkg, label, !!disabled);
       });
 
       card.append(main, more);
@@ -425,7 +471,7 @@ function closeAppMenus() {
   document.querySelectorAll(".app-menu").forEach((menu) => menu.remove());
 }
 
-function toggleAppMenu(card, pkg, label) {
+function toggleAppMenu(card, pkg, label, disabled = false) {
   const existing = card.querySelector(".app-menu");
   closeAppMenus();
   if (existing) return;
@@ -433,8 +479,11 @@ function toggleAppMenu(card, pkg, label) {
   const name = label || pkg;
   const menu = document.createElement("div");
   menu.className = "app-menu";
+  const toggleAction = disabled
+    ? ["启用", "enable?enabled=true", `重新启用 ${name}？`]
+    : ["停用", "enable?enabled=false", `停用 ${name}？它不会出现在电视桌面上。`];
   [
-    ["停用", "enable?enabled=false", `停用 ${name}？它不会出现在电视桌面上。`],
+    toggleAction,
     ["清数据", "clear", `清除 ${name} 的全部数据？`],
     ["卸载", "uninstall", `从电视卸载 ${name}？`],
   ].forEach(([text, action, question]) => {
@@ -612,7 +661,8 @@ function installApk() {
     `<div class="line"><span class="mark">·</span><span>正在上传…</span></div>`;
 
   const xhr = new XMLHttpRequest();
-  xhr.open("POST", withToken(`/api/install${queue ? "?queue=true" : ""}`));
+  xhr.open("POST", `/api/install${queue ? "?queue=true" : ""}`);
+  if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
 
   xhr.upload.onprogress = (event) => {
     if (event.lengthComputable) {
@@ -624,6 +674,14 @@ function installApk() {
       `<div class="line"><span class="mark">·</span><span>上传完成，等待电视执行…</span></div>`;
   };
   xhr.onload = () => {
+    if (xhr.status === 401) {
+      installing = false;
+      $("installBtn").disabled = false;
+      $("clearBtn").disabled = false;
+      handleUnauthorized();
+      installFailed("访问令牌无效或已过期，请重新认证");
+      return;
+    }
     let body = {};
     try {
       body = JSON.parse(xhr.responseText);
@@ -1035,18 +1093,41 @@ function renderDiagnosis(diag) {
   repairBtn.hidden = !diag.can_repair;
   repairBtn.disabled = false;
   repairBtn.textContent = "一键修复";
+
+  const verifierBtn = $("verifierBtn");
+  const hasDisabledVerifier = Array.isArray(diag.verifier_disabled) && diag.verifier_disabled.length > 0;
+  verifierBtn.hidden = !hasDisabledVerifier;
+  verifierBtn.disabled = false;
+  verifierBtn.textContent = "恢复安装器";
+
   $("diagHint").textContent = diag.hint || "";
 }
 
 async function runDiagnose() {
   $("diagRows").innerHTML = '<div class="diag-row"><span class="detail">检测中…</span></div>';
   $("repairBtn").hidden = true;
+  $("verifierBtn").hidden = true;
   $("diagHint").textContent = "";
   try {
     renderDiagnosis(await api("/api/diagnose"));
   } catch (err) {
     $("diagRows").innerHTML =
       `<div class="diag-row"><span class="mark bad">✗</span><span>${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+async function runRestoreVerifier() {
+  const btn = $("verifierBtn");
+  btn.disabled = true;
+  btn.textContent = "恢复中…";
+  try {
+    const result = await api("/api/repair/verifier", { method: "POST" });
+    if (result.diagnosis) renderDiagnosis(result.diagnosis);
+    toast(result.ok ? "安装器已恢复启用" : "部分安装器恢复失败，请检查诊断信息", !result.ok);
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "恢复安装器";
+    toast(err.message, true);
   }
 }
 
@@ -1072,6 +1153,7 @@ async function runRepair() {
 
 $("diagBtn").addEventListener("click", runDiagnose);
 $("repairBtn").addEventListener("click", runRepair);
+$("verifierBtn").addEventListener("click", runRestoreVerifier);
 
 // ---------- boot ----------------------------------------------------------
 // `?tab=updates` wins over the remembered pane so a link can deep-link.
@@ -1094,18 +1176,16 @@ $("gateInput").addEventListener("keydown", (event) => {
 });
 
 (async function boot() {
-  // A home-screen app on iOS gets its own storage, so the token saved in Safari
-  // does not carry over. Ask for it once instead of showing a wall of 401s.
-  if (!token) {
-    try {
-      const probe = await fetch("/api/health");
-      if (probe.status === 401) {
-        showGate();
-        return;
-      }
-    } catch {
-      /* network trouble is not an auth problem; let the normal flow report it */
+  // Verify token upfront so a missing or stale token prompts the gate cleanly
+  // instead of spraying 401 errors across every panel.
+  try {
+    const probe = await fetch("/api/health", { headers: authHeaders() });
+    if (probe.status === 401) {
+      handleUnauthorized();
+      return;
     }
+  } catch {
+    /* network trouble is not an auth problem; let the normal flow report it */
   }
 
   switchPane(savedPane);

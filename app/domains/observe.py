@@ -220,13 +220,31 @@ class Observer:
     # -- apps --------------------------------------------------------------
     async def apps(self) -> list[dict[str, Any]]:
         self._probe.require_online()
-        raw = await self._adb.shell("pm list packages -3", timeout=self._s.long_timeout)
-        packages = sorted(
-            line.removeprefix("package:").strip()
-            for line in raw.splitlines()
-            if line.startswith("package:")
+        raw = await self._adb.shell(
+            "echo '@@ALL'; pm list packages -3; echo '@@DISABLED'; pm list packages -3 -d",
+            timeout=self._s.long_timeout,
         )
-        return [{"package": pkg} for pkg in packages]
+        all_section = _section(raw, "ALL")
+        disabled_section = _section(raw, "DISABLED")
+        if all_section or disabled_section:
+            packages = sorted(
+                line.removeprefix("package:").strip()
+                for line in all_section.splitlines()
+                if line.startswith("package:")
+            )
+            disabled = {
+                line.removeprefix("package:").strip()
+                for line in disabled_section.splitlines()
+                if line.startswith("package:")
+            }
+        else:
+            packages = sorted(
+                line.removeprefix("package:").strip()
+                for line in raw.splitlines()
+                if line.startswith("package:")
+            )
+            disabled = set()
+        return [{"package": pkg, "disabled": pkg in disabled} for pkg in packages]
 
 
 _AAPT_LABEL_RE = re.compile(r"^(application-label(?:-[A-Za-z0-9-]+)?):'(.*)'$")

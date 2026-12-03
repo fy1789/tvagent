@@ -11,6 +11,8 @@ out and compare them pairwise, which gets every case on this TV right.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import re
 import time
@@ -530,11 +532,32 @@ class Updater:
     def _cache(self, source_id: int) -> Path:
         return self._s.data_dir / "downloads" / f"source-{source_id}.apk"
 
+    def _partial_paths(self, source_id: int, url: str, version: str) -> tuple[Path, Path]:
+        digest = hashlib.sha256(f"{url}\0{version}".encode("utf-8")).hexdigest()[:16]
+        base = self._s.data_dir / "downloads" / f"source-{source_id}-{digest}"
+        return base.with_suffix(".part"), base.with_suffix(".part.json")
+
+    def _clear_partials(self, source_id: int, keep: Path | None = None) -> None:
+        downloads = self._s.data_dir / "downloads"
+        if not downloads.is_dir():
+            return
+        patterns = (
+            f"source-{source_id}.part",
+            f"source-{source_id}-*.part",
+            f"source-{source_id}-*.part.json",
+        )
+        keep_meta = keep.with_suffix(".part.json") if keep is not None else None
+        for pattern in patterns:
+            for path in downloads.glob(pattern):
+                if path == keep or path == keep_meta:
+                    continue
+                path.unlink(missing_ok=True)
+
     async def discard(self, source_id: int) -> None:
         await self._store.forget_transfer(source_id)
         apk = self._cache(source_id)
         apk.unlink(missing_ok=True)
-        apk.with_suffix(".part").unlink(missing_ok=True)
+        self._clear_partials(source_id)
 
     async def check_and_prepare(self, source_id: int, scheduled: bool = False) -> dict[str, Any]:
         async with self.lock(source_id):
@@ -573,7 +596,12 @@ class Updater:
     async def _download(self, source: dict) -> None:
         local = self._cache(source["id"])
         local.parent.mkdir(parents=True, exist_ok=True)
-        partial = local.with_suffix(".part")
+        partial, meta_path = self._partial_paths(
+            source["id"], str(source["latest_url"] or ""), str(source["latest_version"] or "")
+        )
+        # Drop any stale partial belonging to another URL or version before resuming.
+        self._clear_partials(source["id"], keep=partial)
+
         target = httpx.URL(source["latest_url"])
         headers = {}
         if (source["kind"] == "github" and target.scheme == "https"
@@ -584,25 +612,60 @@ class Updater:
         resume_from = partial.stat().st_size if partial.is_file() else 0
         if resume_from:
             headers["Range"] = f"bytes={resume_from}-"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    validator = meta.get("etag") or meta.get("last_modified")
+                    if validator:
+                        headers["If-Range"] = str(validator)
+                except (OSError, ValueError):
+                    pass
         async with httpx.AsyncClient(timeout=600, follow_redirects=True) as client:
             async with client.stream("GET", target, headers=headers) as response:
                 if response.status_code == 416:
                     partial.unlink(missing_ok=True)
+                    meta_path.unlink(missing_ok=True)
                     raise ValueError("cached partial does not match the remote file")
                 if resume_from and response.status_code != 206:
-                    # The server ignored the range; appending would corrupt it.
+                    # The server ignored the range (or If-Range mismatched); start fresh.
                     resume_from = 0
                 response.raise_for_status()
+                etag = response.headers.get("etag", "").strip()
+                last_modified = response.headers.get("last-modified", "").strip()
+                if etag or last_modified:
+                    try:
+                        meta_path.write_text(
+                            json.dumps(
+                                {
+                                    "url": source["latest_url"],
+                                    "version": source["latest_version"],
+                                    "etag": etag,
+                                    "last_modified": last_modified,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                    except OSError:
+                        pass
                 with partial.open("ab" if resume_from else "wb") as handle:
                     async for chunk in response.aiter_bytes(1 << 16):
                         handle.write(chunk)
-        info = await asyncio.to_thread(read_apk_info, partial)
+        try:
+            info = await asyncio.to_thread(read_apk_info, partial)
+        except ValueError:
+            # A corrupt file or HTML error page must be discarded immediately,
+            # otherwise the next attempt would Range-resume onto broken bytes.
+            partial.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+            raise
         if info.package != source["package"]:
             # Keep the .part on network failures so the next attempt resumes,
             # but a file for the wrong package is never worth keeping.
             partial.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
             raise ValueError(f"expected {source['package']}, APK contains {info.package}")
         partial.replace(local)
+        meta_path.unlink(missing_ok=True)
 
     async def install(self, source_id: int) -> dict[str, Any]:
         async with self.lock(source_id):
