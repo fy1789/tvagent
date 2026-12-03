@@ -1603,10 +1603,134 @@ const EVENT_LABEL = {
   "device.sleep": "定时待机",
   "job.done": "装包完成",
   "job.failed": "装包失败",
+  "update.available": "发现应用更新",
+  "update.succeeded": "应用更新完成",
+  "update.failed": "应用更新失败",
   "verifier.disabled": "安装器异常禁用",
   "snapshot.created": "创建配置快照",
   "snapshot.restored": "回滚配置快照",
 };
+
+const JOB_KIND_LABEL = {
+  install: "安装 APK",
+};
+
+const EVENT_STAGE_LABEL = {
+  download: "下载失败",
+  install: "安装失败",
+};
+
+const EVENT_REASON_LABEL = {
+  "tcp open": "端口正常",
+  "tcp closed": "端口未响应（电视关机或断网）",
+  starting: "初始化中",
+};
+
+const ADB_STATE_LABEL = {
+  device: "ADB 已连接",
+  offline: "ADB 离线",
+  unknown: "ADB 未连接",
+};
+
+const EVENT_KEY_LABEL = {
+  id: "编号",
+  job_id: "任务编号",
+  source_id: "订阅编号",
+  kind: "类型",
+  name: "名称",
+  label: "应用",
+  package: "包名",
+  packages: "包名",
+  version: "版本",
+  installed: "当前版本",
+  latest: "最新版本",
+  requested: "目标版本",
+  schedule: "计划时间",
+  reason: "原因",
+  adb_state: "连接状态",
+  error: "失败原因",
+  warning: "告警",
+  sections: "回滚项",
+};
+
+function formatEventDetail(evt) {
+  const p = evt.payload || {};
+  const kind = evt.kind;
+  const parts = [];
+
+  if (kind === "job.done" || kind === "job.failed") {
+    if (p.id !== undefined && p.id !== null) parts.push(`任务 #${p.id}`);
+    if (p.kind) parts.push(JOB_KIND_LABEL[p.kind] || p.kind);
+    const appText = p.label
+      ? `${p.label}${p.version ? ` v${p.version}` : ""}`
+      : p.name || p.package;
+    if (appText) parts.push(appText);
+    if (p.label && p.name && p.name !== p.label) parts.push(p.name);
+    if (p.warning) parts.push(`告警：${p.warning}`);
+    if (p.error) parts.push(`原因：${p.error}`);
+    return parts.join(" · ");
+  }
+
+  if (kind === "update.available" || kind === "update.succeeded" || kind === "update.failed") {
+    parts.push(p.auto ? "自动更新" : "手动订阅");
+    const appName = p.label
+      ? `${p.label}${p.package ? `（${p.package}）` : ""}`
+      : p.package || (p.source_id ? `订阅 #${p.source_id}` : "");
+    if (appName) parts.push(appName);
+    if (kind === "update.available") {
+      parts.push(`${p.installed || "未安装"} → ${p.latest || "未知"}`);
+    } else if (kind === "update.succeeded") {
+      const ver = p.version || p.requested;
+      if (ver) parts.push(`已更新至 ${ver}`);
+      if (p.warning) parts.push(`告警：${p.warning}`);
+    } else {
+      if (p.version) parts.push(`目标 ${p.version}`);
+      const stagePrefix = EVENT_STAGE_LABEL[p.stage] || "失败原因";
+      if (p.error) parts.push(`${stagePrefix}：${p.error}`);
+    }
+    return parts.join(" · ");
+  }
+
+  if (kind === "device.online" || kind === "device.offline") {
+    if (p.reason) parts.push(EVENT_REASON_LABEL[p.reason] || p.reason);
+    if (p.adb_state) parts.push(ADB_STATE_LABEL[p.adb_state] || `ADB 状态：${p.adb_state}`);
+    return parts.join(" · ");
+  }
+
+  if (kind === "device.sleep") {
+    if (p.schedule) parts.push(`计划时间 ${p.schedule}`);
+    return parts.join(" · ");
+  }
+
+  if (kind === "verifier.disabled") {
+    if (Array.isArray(p.packages) && p.packages.length) {
+      parts.push(`被禁用安装器：${p.packages.join("、")}`);
+    }
+    if (p.job_id) parts.push(`任务 #${p.job_id}`);
+    if (p.package) parts.push(`应用 ${p.package}`);
+    if (p.warning) parts.push(p.warning);
+    return parts.join(" · ");
+  }
+
+  if (kind === "snapshot.created" || kind === "snapshot.restored") {
+    if (p.id !== undefined && p.id !== null) parts.push(`快照 #${p.id}`);
+    if (p.name) parts.push(p.name);
+    if (Array.isArray(p.sections) && p.sections.length) {
+      const secMap = Object.fromEntries(SNAP_SECTIONS);
+      parts.push(`回滚项：${p.sections.map((s) => secMap[s] || s).join("、")}`);
+    }
+    return parts.join(" · ");
+  }
+
+  return Object.entries(p)
+    .filter(([k, v]) => k !== "at" && v !== null && v !== undefined && v !== "")
+    .map(([k, v]) => {
+      const keyName = EVENT_KEY_LABEL[k] || k;
+      const val = Array.isArray(v) ? v.join("、") : v;
+      return `${keyName}：${val}`;
+    })
+    .join(" · ");
+}
 
 // ---------- snapshots & selective rollback --------------------------------
 const SNAP_SECTIONS = [
@@ -1784,12 +1908,7 @@ async function loadEventsHistory() {
         const ts = new Date(evt.ts * 1000).toLocaleString();
         title.textContent = `${label} · ${ts}`;
         li.append(title);
-        const detailText = evt.payload && Object.keys(evt.payload).length
-          ? Object.entries(evt.payload)
-              .filter(([, v]) => v !== null && v !== undefined && v !== "")
-              .map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(",") : v}`)
-              .join(" · ")
-          : "";
+        const detailText = formatEventDetail(evt);
         if (detailText) {
           const detail = document.createElement("div");
           detail.className = "note";

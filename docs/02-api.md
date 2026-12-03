@@ -22,7 +22,7 @@ Authorization: Bearer <token>
   "ok": true,
   "adb_server": true,
   "device": { "online": true, "adb_state": "device", "reason": "tcp open", ... },
-  "version": "0.3.0"
+  "version": "0.3.1"
 }
 ```
 
@@ -117,7 +117,7 @@ Web UI 默认**不自动刷新**，点按钮才抓一次，并且总是带 `fres
 
 ### `GET /api/events/history?limit=50`
 
-读取持久化在 SQLite `events` 表中的近期事件（上下线、装包结果、定时待机、安装器告警等），`limit` 上限 200。
+读取持久化在 SQLite `events` 表中的近期事件（上下线、装包结果、应用自动/订阅更新发现与成败、定时待机、配置快照、安装器告警等），`limit` 上限 200。对历史遗留的 `job.done`/`job.failed` 事件会自动关联 `jobs` 表补齐文件名，对带包名的事件自动补齐缓存应用名。
 
 ```json
 {

@@ -196,6 +196,16 @@ class Store:
         )
         return [self._job(row) for row in rows]
 
+    async def jobs_by_ids(self, job_ids: list[int]) -> dict[int, dict[str, Any]]:
+        ids = sorted({int(jid) for jid in job_ids if isinstance(jid, int)})
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        rows = await self._read(
+            f"SELECT * FROM jobs WHERE id IN ({placeholders})", tuple(ids)
+        )
+        return {int(row["id"]): self._job(row) for row in rows}
+
     # -- events ------------------------------------------------------------
     async def add_event(self, kind: str, payload: dict[str, Any]) -> None:
         await self._write(

@@ -187,6 +187,7 @@ class Updater:
         self._http: httpx.AsyncClient | None = None
         self._busy = False
         self._locks: dict[int, asyncio.Lock] = {}
+        self._seen_available: set[str] = set()
         # Unix ts until which GitHub refuses us. Set on a 403 so the UI can
         # explain the gap instead of showing three identical red errors.
         self._rate_limited_until = 0.0
@@ -798,15 +799,34 @@ class Updater:
                 await self.discard(source_id)
         if should_deliver:
             self._spawn(self._background_deliver(source_id, install_if_online=scheduled))
-        if scheduled and result.get("update_available") and self._notifier:
+        if scheduled and result.get("update_available"):
             latest = result.get("latest") or ""
-            await self._notifier.notify(
-                "update.available",
-                f"发现新版本：{result['package']}",
-                f"{result.get('installed') or '未安装'} -> {latest}",
-                data={"source_id": source_id, "package": result["package"], "latest": latest},
-                dedupe_key=f"avail:{source_id}:{latest}",
-            )
+            avail_key = f"{source_id}:{latest}"
+            if avail_key not in self._seen_available:
+                self._seen_available.add(avail_key)
+                if len(self._seen_available) > 256:
+                    self._seen_available.clear()
+                    self._seen_available.add(avail_key)
+                label = (await self._store.app_labels()).get(result["package"])
+                await self._store.add_event(
+                    "update.available",
+                    {
+                        "source_id": source_id,
+                        "package": result["package"],
+                        **({"label": label} if label else {}),
+                        "installed": result.get("installed"),
+                        "latest": latest,
+                        "auto": bool(result.get("auto_install")),
+                    },
+                )
+            if self._notifier:
+                await self._notifier.notify(
+                    "update.available",
+                    f"发现新版本：{result['package']}",
+                    f"{result.get('installed') or '未安装'} -> {latest}",
+                    data={"source_id": source_id, "package": result["package"], "latest": latest},
+                    dedupe_key=f"avail:{source_id}:{latest}",
+                )
         return result
 
     async def _background_deliver(self, source_id: int, *, install_if_online: bool) -> None:
@@ -852,8 +872,22 @@ class Updater:
             await self._store.transfer_state(sid, "ready")
             self._emit_transfer(sid, "ready", version=source["latest_version"])
         except Exception as exc:
-            await self._store.transfer_state(sid, "failed", str(exc)[:300])
-            self._emit_transfer(sid, "failed", version=source["latest_version"], error=str(exc)[:300])
+            err_msg = str(exc)[:300]
+            await self._store.transfer_state(sid, "failed", err_msg)
+            self._emit_transfer(sid, "failed", version=source["latest_version"], error=err_msg)
+            label = (await self._store.app_labels()).get(source["package"])
+            await self._store.add_event(
+                "update.failed",
+                {
+                    "source_id": sid,
+                    "package": source["package"],
+                    **({"label": label} if label else {}),
+                    "version": source["latest_version"],
+                    "stage": "download",
+                    "auto": bool(source["auto_install"]),
+                    "error": err_msg,
+                },
+            )
             raise ValueError(f"APK download failed: {exc}") from exc
 
     async def _download(self, source: dict) -> None:
@@ -1055,6 +1089,23 @@ class Updater:
                 # Installed fine, but the stock installer stayed disabled.
                 await self._store.transfer_state(sid, "done", None, warning)
             self._emit_transfer(sid, "done", version=source["latest_version"], warning=warning)
+            await self._store.add_event(
+                "update.succeeded",
+                {
+                    "source_id": sid,
+                    "package": info.package,
+                    **({"label": info.label} if info.label else {}),
+                    "version": installed,
+                    "requested": source["latest_version"],
+                    "auto": bool(source["auto_install"]),
+                    **({"warning": warning} if warning else {}),
+                },
+            )
+            if warning:
+                await self._store.add_event(
+                    "verifier.disabled",
+                    {"package": info.package, "warning": warning},
+                )
             if self._notifier:
                 if warning:
                     await self._notifier.notify(
@@ -1088,15 +1139,29 @@ class Updater:
                     error=str(exc)[:300],
                 )
                 return waiting
-            await self._store.transfer_state(sid, "failed", str(exc)[:300])
+            err_msg = str(exc)[:300]
+            await self._store.transfer_state(sid, "failed", err_msg)
             self._emit_transfer(
-                sid, "failed", version=source["latest_version"], error=str(exc)[:300]
+                sid, "failed", version=source["latest_version"], error=err_msg
+            )
+            label = (await self._store.app_labels()).get(source["package"])
+            await self._store.add_event(
+                "update.failed",
+                {
+                    "source_id": sid,
+                    "package": source["package"],
+                    **({"label": label} if label else {}),
+                    "version": source["latest_version"],
+                    "stage": "install",
+                    "auto": bool(source["auto_install"]),
+                    "error": err_msg,
+                },
             )
             if self._notifier:
                 await self._notifier.notify(
                     "update.failed",
                     f"应用更新失败：{source['package']}",
-                    str(exc)[:300],
+                    err_msg,
                     data={"source_id": sid, "package": source["package"], "version": source["latest_version"]},
                 )
             log.warning("install %s failed: %s", source["package"], exc)

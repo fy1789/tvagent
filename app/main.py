@@ -118,7 +118,9 @@ async def _run_next_job(ctx: Ctx) -> bool:
     job = await ctx.store.claim_next()
     if not job:
         return False
-    event = {"id": job["id"], "kind": job["kind"]}
+    event: dict[str, Any] = {"id": job["id"], "kind": job["kind"]}
+    if job["payload"].get("name"):
+        event["name"] = job["payload"]["name"]
     ctx.probe.publish(
         {"kind": "job.updated", "ts": time.time(), "job_id": job["id"], "status": "running"}
     )
@@ -127,6 +129,11 @@ async def _run_next_job(ctx: Ctx) -> bool:
         if job["kind"] != "install":
             raise ValueError(f"unknown job kind {job['kind']}")
         info = await asyncio.to_thread(read_apk_info, apk)
+        event["package"] = info.package
+        if info.label:
+            event["label"] = info.label
+        if info.version:
+            event["version"] = info.version
         already_installed = False
         if job["attempts"] > 1:
             code = await ctx.deployer.installed_code(info.package)
@@ -168,6 +175,11 @@ async def _run_next_job(ctx: Ctx) -> bool:
         return True
     await ctx.store.finish(job["id"], "done", warning=result.get("warning"))
     if result.get("warning"):
+        event["warning"] = result["warning"]
+        await ctx.store.add_event(
+            "verifier.disabled",
+            {"job_id": job["id"], "warning": result["warning"]},
+        )
         await ctx.notifier.notify(
             "verifier.disabled",
             "严重告警：系统安装器未恢复",

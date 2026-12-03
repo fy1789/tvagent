@@ -1,7 +1,7 @@
 services:
   tvagent:
     build: .
-    image: tvagent:${TVAGENT_VERSION:-0.3.0}
+    image: tvagent:${TVAGENT_VERSION:-0.3.1}
     container_name: tvagent
     # host network on purpose: the adb server that tv_watch.sh maintains only
     # listens on 127.0.0.1:5037. Sharing the namespace reuses that connection

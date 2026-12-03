@@ -233,8 +233,36 @@ async def logs_tail(c: Ctx = Depends(ctx), lines: int = 200) -> dict[str, Any]:
 
 @router.get("/events/history")
 async def events_history(c: Ctx = Depends(ctx), limit: int = 50) -> dict[str, Any]:
-    """Recent persisted events (online/offline, installs, scheduled sleep, verifier alerts)."""
+    """Recent persisted events (online/offline, installs, updates, sleep, alerts)."""
     items = await c.store.recent_events(limit=max(1, min(limit, 200)))
+    missing_job_ids = [
+        int(item["payload"]["id"])
+        for item in items
+        if item["kind"] in ("job.done", "job.failed")
+        and isinstance(item["payload"].get("id"), int)
+        and not item["payload"].get("name")
+    ]
+    jobs_map = await c.store.jobs_by_ids(missing_job_ids) if missing_job_ids else {}
+    needs_labels = any(
+        item["payload"].get("package") and not item["payload"].get("label")
+        for item in items
+    )
+    labels_map = await c.store.app_labels() if needs_labels else {}
+    for item in items:
+        payload = item["payload"]
+        if item["kind"] in ("job.done", "job.failed"):
+            jid = payload.get("id")
+            if isinstance(jid, int) and jid in jobs_map:
+                job = jobs_map[jid]
+                if not payload.get("name") and job["payload"].get("name"):
+                    payload["name"] = job["payload"]["name"]
+                if not payload.get("warning") and job.get("warning"):
+                    payload["warning"] = job["warning"]
+                if not payload.get("error") and job.get("error"):
+                    payload["error"] = job["error"]
+        pkg = payload.get("package")
+        if pkg and not payload.get("label") and pkg in labels_map:
+            payload["label"] = labels_map[pkg]
     return {"events": items, "count": len(items)}
 
 

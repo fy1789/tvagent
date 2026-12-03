@@ -2,6 +2,19 @@
 
 本项目版本号以 `app/__init__.py` 的 `__version__` 为单一来源，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.3.1] - 2026-12-03
+
+### 新增
+- **应用更新事件持久化**：订阅/自动更新在定时发现新版本（`update.available`，按源+版本去重）、更新安装成功（`update.succeeded`）及下载/安装失败（`update.failed`）时均写入 SQLite `events` 表，并在系统页「近期事件」完整展示。
+
+### 优化
+- **近期事件中文化与历史补全**：
+  - 装包事件写入原始文件名、应用名、包名与版本号；
+  - `GET /api/events/history` 自动关联 `jobs` 表与 `apps` 缓存，为历史遗留的 `job.done`/`job.failed` 事件补齐 APK 文件名与应用名；
+  - 前端「近期事件」改为全中文语义化明细展示（如 `任务 #5 · 安装 APK · xxx.apk`、`自动更新 · SmartTube · 已更新至 32.80`），替代原始英文 `id=5 · kind=install`。
+
+---
+
 ## [0.3.0] - 2026-12-03
 
 ### 新增

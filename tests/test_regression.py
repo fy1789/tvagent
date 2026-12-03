@@ -580,6 +580,62 @@ class ApiSurfaceAndAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_sched.status_code, 200)
         self.assertEqual(await self.store.get_kv("sleep_at"), "23:15")
 
+    async def test_events_history_enriches_legacy_jobs_and_records_updates(self) -> None:
+        auth = {"Authorization": "Bearer secret-token-123"}
+        # Legacy job.done event with only id + kind should be enriched from jobs table.
+        jid = await self.store.enqueue(
+            "install", {"path": "/data/uploads/a.apk", "name": "DemoApp_1.0.apk"}
+        )
+        await self.store.finish(jid, "done")
+        await self.store.add_event("job.done", {"id": jid, "kind": "install"})
+
+        # App label cache should also enrich update events lacking label.
+        await self.store.upsert_app("org.demo.tv", "演示电视", "1.0")
+        sid = await self.store.add_source(
+            "org.demo.tv", "url", "https://example.com/demo.apk", auto_install=True
+        )
+        await self.store.record_check(
+            sid, "2.0", "https://example.com/demo.apk", "demo.apk", None
+        )
+        with (
+            patch.object(
+                self.ctx.updater,
+                "check",
+                AsyncMock(
+                    return_value={
+                        "id": sid,
+                        "package": "org.demo.tv",
+                        "kind": "url",
+                        "installed": "1.0",
+                        "latest": "2.0",
+                        "asset": "demo.apk",
+                        "update_available": True,
+                        "unknown": False,
+                        "auto_install": True,
+                        "error": None,
+                    }
+                ),
+            ),
+            patch.object(self.ctx.updater, "_background_deliver", AsyncMock()),
+        ):
+            await self.ctx.updater.check_and_prepare(sid, scheduled=True)
+            await self.ctx.updater.drain_background()
+
+        # Record a simulated update.succeeded event without label to verify enrichment.
+        await self.store.add_event(
+            "update.succeeded",
+            {"source_id": sid, "package": "org.demo.tv", "version": "2.0", "auto": True},
+        )
+
+        resp = await self.client.get("/api/events/history?limit=10", headers=auth)
+        self.assertEqual(resp.status_code, 200)
+        events = resp.json()["events"]
+        by_kind = {evt["kind"]: evt["payload"] for evt in events}
+        self.assertEqual(by_kind["job.done"]["name"], "DemoApp_1.0.apk")
+        self.assertEqual(by_kind["update.available"]["label"], "演示电视")
+        self.assertTrue(by_kind["update.available"]["auto"])
+        self.assertEqual(by_kind["update.succeeded"]["label"], "演示电视")
+
 
 if __name__ == "__main__":
     unittest.main()
