@@ -64,28 +64,49 @@ _UPLOAD_SWEEP_INTERVAL = 600.0
 
 
 async def _queue_worker(ctx: Ctx, wakeup: asyncio.Event) -> None:
-    """Drain queued jobs, waking immediately when something is enqueued."""
+    """Drain queued jobs, waking immediately on enqueue or device.online."""
     last_sweep = 0.0
-    while True:
-        try:
-            while ctx.probe.state.online and await _run_next_job(ctx):
+    probe_queue = ctx.probe.subscribe()
+
+    async def _watch_online() -> None:
+        while True:
+            event = await probe_queue.get()
+            if event.get("kind") == "device.online":
+                wakeup.set()
+
+    watcher = asyncio.create_task(_watch_online(), name="queue_online_wakeup")
+    try:
+        while True:
+            try:
+                while ctx.probe.state.online and await _run_next_job(ctx):
+                    pass
+                await ctx.updater.resume_transfers()
+                now = time.time()
+                if now - last_sweep >= _UPLOAD_SWEEP_INTERVAL:
+                    last_sweep = now
+                    removed = await _sweep_uploads(ctx)
+                    if removed:
+                        log.info("removed %s expired upload(s)", removed)
+                    pruned = await ctx.store.prune_history()
+                    if pruned["events_deleted"] or pruned["jobs_deleted"]:
+                        log.info(
+                            "pruned history: %s event(s), %s job(s)",
+                            pruned["events_deleted"],
+                            pruned["jobs_deleted"],
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("queue processing failed")
+            try:
+                await asyncio.wait_for(wakeup.wait(), timeout=15)
+            except asyncio.TimeoutError:
                 pass
-            await ctx.updater.resume_transfers()
-            now = time.time()
-            if now - last_sweep >= _UPLOAD_SWEEP_INTERVAL:
-                last_sweep = now
-                removed = await _sweep_uploads(ctx)
-                if removed:
-                    log.info("removed %s expired upload(s)", removed)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("queue processing failed")
-        try:
-            await asyncio.wait_for(wakeup.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            pass
-        wakeup.clear()
+            wakeup.clear()
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        ctx.probe.unsubscribe(probe_queue)
 
 
 async def _run_next_job(ctx: Ctx) -> bool:
@@ -93,6 +114,9 @@ async def _run_next_job(ctx: Ctx) -> bool:
     if not job:
         return False
     event = {"id": job["id"], "kind": job["kind"]}
+    ctx.probe.publish(
+        {"kind": "job.updated", "ts": time.time(), "job_id": job["id"], "status": "running"}
+    )
     apk = Path(job["payload"]["path"])
     try:
         if job["kind"] != "install":
@@ -113,9 +137,27 @@ async def _run_next_job(ctx: Ctx) -> bool:
     except Exception as exc:  # noqa: BLE001 - surfaced through /api/jobs
         if isinstance(exc, (DeviceOffline, AdbServerDown, AdbTimeout)) and job["attempts"] < 3:
             await ctx.store.finish(job["id"], "pending", str(exc)[:500])
+            ctx.probe.publish(
+                {
+                    "kind": "job.updated",
+                    "ts": time.time(),
+                    "job_id": job["id"],
+                    "status": "pending",
+                    "error": str(exc)[:300],
+                }
+            )
             return True
         await ctx.store.finish(job["id"], "failed", str(exc)[:500])
         await ctx.store.add_event("job.failed", {**event, "error": str(exc)[:300]})
+        ctx.probe.publish(
+            {
+                "kind": "job.updated",
+                "ts": time.time(),
+                "job_id": job["id"],
+                "status": "failed",
+                "error": str(exc)[:300],
+            }
+        )
         return True
     await ctx.store.finish(job["id"], "done", warning=result.get("warning"))
     if job["payload"].get("unique_upload"):
@@ -124,6 +166,15 @@ async def _run_next_job(ctx: Ctx) -> bool:
         except OSError as exc:
             log.warning("could not remove completed upload %s: %s", apk, exc)
     await ctx.store.add_event("job.done", event)
+    ctx.probe.publish(
+        {
+            "kind": "job.updated",
+            "ts": time.time(),
+            "job_id": job["id"],
+            "status": "done",
+            "warning": result.get("warning"),
+        }
+    )
     return True
 
 

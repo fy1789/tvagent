@@ -97,7 +97,11 @@ ssh my-debian2 "cd /opt/tvagent && sed -i 's/^TVAGENT_LOGCAT_FILTER=.*/TVAGENT_L
 |---|---|---|
 | `TZ` | `Asia/Shanghai` | 容器时区（镜像内置 `tzdata`），影响定时待机、logcat 归档命名与限流提示时间 |
 | `TVAGENT_UPLOAD_TTL_HOURS` | 24 | 没有任务引用的上传 APK 保留时长，过期由 worker 清理 |
+| `TVAGENT_MAX_UPLOAD_MB` | 512 | `POST /api/install` 单次上传大小上限（MB） |
 | `TVAGENT_SLEEP_AT` | 空 | 每天待机时间 `HH:MM`。只能待机，不能远程唤醒 |
+| `TVAGENT_HTTP_PROXY` | 空 | 更新检查与 APK 下载使用的可选 HTTP/HTTPS 代理 |
+| `TVAGENT_GITHUB_MIRROR` | 空 | 可选 GitHub Release 下载镜像前缀（如 `https://ghfast.top`） |
+| `TVAGENT_ALLOW_PRIVATE_SOURCES` | `false` | 是否允许 `json`/`url` 订阅源访问私网地址（回环与链路本地始终拦截） |
 
 `PUT /api/schedule` 可以在不改 `.env` 的情况下调整待机时间，并持久化到 SQLite `kv` 表（容器重启后保持生效；从未通过接口设置时回退 `TVAGENT_SLEEP_AT`）。
 

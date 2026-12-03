@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     # Uploaded APKs are kept after a failed install for a second look; anything
     # older than this and not referenced by a queued job is removed.
     upload_ttl_hours: float = 24.0
+    max_upload_mb: int = 512
     # Optional HH:MM (device local time). When set, the TV is put to sleep once
     # per day. It cannot wake it again: standby drops Wi-Fi and adb with it.
     sleep_at: str = ""
@@ -64,6 +65,11 @@ class Settings(BaseSettings):
     # Optional. Anonymous GitHub API calls are capped at 60/hour per IP, which
     # is plenty for a handful of sources but leaves no headroom for retries.
     github_token: str = ""
+    # Optional HTTP/HTTPS proxy and GitHub download mirror prefix for updates.
+    http_proxy: str = ""
+    github_mirror: str = ""
+    # Block loopback, link-local and private IP sources by default (SSRF defense).
+    allow_private_sources: bool = False
 
     # --- repair -----------------------------------------------------------
     # tvagent does not own the adb connection; the host does. Repair therefore

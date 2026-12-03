@@ -396,13 +396,56 @@ class Store:
     async def delete_kv(self, key: str) -> None:
         await self._write("DELETE FROM kv WHERE key=?", (key,))
 
+    # -- maintenance -------------------------------------------------------
+    async def prune_history(
+        self,
+        *,
+        events_keep_days: float = 14.0,
+        events_max_rows: int = 5000,
+        jobs_keep_days: float = 30.0,
+        jobs_max_rows: int = 500,
+    ) -> dict[str, int]:
+        """Trim old events and completed/failed jobs while keeping active jobs intact."""
+        now = time.time()
+        event_cutoff = now - events_keep_days * 86400
+        job_cutoff = now - jobs_keep_days * 86400
+
+        def prune() -> dict[str, int]:
+            conn = self._require()
+            with conn:
+                c1 = conn.execute("DELETE FROM events WHERE ts < ?", (event_cutoff,))
+                c2 = conn.execute(
+                    "DELETE FROM events WHERE id NOT IN "
+                    "(SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+                    (events_max_rows,),
+                )
+                c3 = conn.execute(
+                    "DELETE FROM jobs WHERE status IN ('done','failed') AND updated_at < ?",
+                    (job_cutoff,),
+                )
+                c4 = conn.execute(
+                    "DELETE FROM jobs WHERE status IN ('done','failed') AND id NOT IN "
+                    "(SELECT id FROM jobs WHERE status IN ('done','failed') ORDER BY id DESC LIMIT ?)",
+                    (jobs_max_rows,),
+                )
+                return {
+                    "events_deleted": max(0, c1.rowcount) + max(0, c2.rowcount),
+                    "jobs_deleted": max(0, c3.rowcount) + max(0, c4.rowcount),
+                }
+
+        async with self._lock:
+            return await asyncio.to_thread(prune)
+
     # -- plumbing ----------------------------------------------------------
     async def _write(self, sql: str, params: tuple) -> int:
-        async with self._lock:
+        def execute() -> int:
             conn = self._require()
-            cur = await asyncio.to_thread(conn.execute, sql, params)
-            await asyncio.to_thread(conn.commit)
-            return int(cur.lastrowid or 0)
+            with conn:
+                cur = conn.execute(sql, params)
+                return int(cur.lastrowid or 0)
+
+        async with self._lock:
+            return await asyncio.to_thread(execute)
 
     async def _read(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         async with self._lock:

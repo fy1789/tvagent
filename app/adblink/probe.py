@@ -68,13 +68,21 @@ class Probe:
     def unsubscribe(self, queue: asyncio.Queue) -> None:
         self._subscribers.discard(queue)
 
-    def _publish(self, payload: dict) -> None:
+    def publish(self, payload: dict) -> None:
         for queue in list(self._subscribers):
             try:
                 queue.put_nowait(payload)
             except asyncio.QueueFull:
-                # A slow SSE client must never stall the probe loop.
+                # A slow SSE client must never stall the event publisher.
                 pass
+
+    def _publish(self, payload: dict) -> None:
+        self.publish(payload)
+
+    async def refresh_now(self) -> DeviceState:
+        """Immediately run a probe tick to refresh online state (e.g. after repair)."""
+        await self._tick()
+        return self.state
 
     # -- lifecycle ---------------------------------------------------------
     async def start(self) -> None:

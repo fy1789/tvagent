@@ -23,6 +23,7 @@ from typing import Any
 from PIL import Image
 
 from ..adblink import AdbClient, Probe
+from ..adblink.safe import quote_arg, valid_package
 from ..config import Settings
 from ..store import Store
 
@@ -346,7 +347,8 @@ class Labels:
         ]
 
     async def _resolve(self, package: str) -> tuple[str | None, str | None]:
-        raw = await self._adb.shell(f"pm path {package}", timeout=20)
+        package = valid_package(package)
+        raw = await self._adb.shell(f"pm path {quote_arg(package)}", timeout=20)
         apk = next(
             (
                 line.removeprefix("package:").strip()
@@ -383,7 +385,10 @@ class LogcatPump:
         self._probe = probe
         self._task: asyncio.Task | None = None
         self._file = None
+        self._current_path: Path | None = None
         self._size = 0
+        self._unflushed = 0
+        self._last_flush = 0.0
         self._search_lock = asyncio.Lock()
 
     async def start(self) -> None:
@@ -413,18 +418,28 @@ class LogcatPump:
         ]
 
     async def _loop(self) -> None:
-        while True:
-            if not self._probe.state.online:
-                await asyncio.sleep(10)
-                continue
-            try:
-                async for chunk in self._adb.stream(self._logcat_args()):
-                    self._append(chunk)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 - reconnect on any failure
-                self._close()
-                await asyncio.sleep(5)
+        queue = self._probe.subscribe()
+        try:
+            while True:
+                if not self._probe.state.online:
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        if event.get("kind") != "device.online":
+                            continue
+                    except asyncio.TimeoutError:
+                        continue
+                    if not self._probe.state.online:
+                        continue
+                try:
+                    async for chunk in self._adb.stream(self._logcat_args()):
+                        self._append(chunk)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - reconnect on any failure
+                    self._close()
+                    await asyncio.sleep(5)
+        finally:
+            self._probe.unsubscribe(queue)
 
     def _path(self) -> Path:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -432,11 +447,21 @@ class LogcatPump:
 
     def _append(self, chunk: bytes) -> None:
         if self._file is None:
-            self._file = open(self._path(), "ab")  # noqa: SIM115 - kept open on purpose
-            self._size = 0
+            path = self._path()
+            self._file = open(path, "ab")  # noqa: SIM115 - kept open on purpose
+            self._current_path = path
+            # Reuse within the same second keeps the existing bytes on disk.
+            self._size = self._file.tell()
+            self._unflushed = 0
+            self._last_flush = time.monotonic()
         self._file.write(chunk)
-        self._file.flush()
         self._size += len(chunk)
+        self._unflushed += len(chunk)
+        now = time.monotonic()
+        if self._unflushed >= 65536 or now - self._last_flush >= 2.0:
+            self._file.flush()
+            self._unflushed = 0
+            self._last_flush = now
         if self._size > self._s.logcat_rotate_mb * 1024 * 1024:
             self._close()
             self._prune()
@@ -444,17 +469,23 @@ class LogcatPump:
     def _close(self) -> None:
         if self._file is not None:
             try:
+                self._file.flush()
+            except OSError:
+                pass
+            try:
                 self._file.close()
             except OSError:
                 pass
             self._file = None
+            self._current_path = None
             self._size = 0
+            self._unflushed = 0
 
     def _prune(self) -> None:
         """Trim the archive to the configured total size, oldest first.
 
-        Deleting by mtime keeps the file currently being written intact: the
-        open file is always the one with the freshest mtime.
+        Explicitly skips the currently open write target so a tiny quota or
+        clock skew never unlinks the active file.
         """
         files = sorted(
             self._s.logcat_dir.glob("logcat-*.log"), key=lambda p: p.stat().st_mtime
@@ -464,6 +495,8 @@ class LogcatPump:
         for old in files:
             if total <= quota:
                 break
+            if self._current_path is not None and old == self._current_path:
+                continue
             try:
                 size = old.stat().st_size
                 old.unlink()

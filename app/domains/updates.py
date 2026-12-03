@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 import httpx
 
 from ..adblink import AdbClient, AdbServerDown, AdbTimeout, DeviceOffline, Probe
+from ..adblink.safe import validate_source_url
 from ..config import Settings
 from ..store import Store
 from .deploy import Deployer
@@ -179,6 +180,8 @@ class Updater:
         self._abi = ""
         self._info: dict[str, Any] | None = None
         self._task: asyncio.Task | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._http: httpx.AsyncClient | None = None
         self._busy = False
         self._locks: dict[int, asyncio.Lock] = {}
         # Unix ts until which GitHub refuses us. Set on a 403 so the UI can
@@ -186,6 +189,75 @@ class Updater:
         self._rate_limited_until = 0.0
 
     # -- lifecycle ---------------------------------------------------------
+    def _client(self) -> httpx.AsyncClient:
+        if self._http is None:
+            kwargs: dict[str, Any] = {
+                "timeout": httpx.Timeout(connect=20.0, read=60.0, write=60.0, pool=20.0),
+                "follow_redirects": True,
+            }
+            if self._s.http_proxy.strip():
+                kwargs["proxy"] = self._s.http_proxy.strip()
+            self._http = httpx.AsyncClient(**kwargs)
+        return self._http
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _done(done_task: asyncio.Task) -> None:
+            self._bg_tasks.discard(done_task)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    log.warning("background update task failed: %s", exc)
+
+        task.add_done_callback(_done)
+        return task
+
+    async def drain_background(self) -> None:
+        """Wait for all active background delivery tasks (useful for tests)."""
+        while self._bg_tasks:
+            tasks = list(self._bg_tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _emit_transfer(
+        self,
+        source_id: int,
+        state: str,
+        *,
+        version: str | None = None,
+        error: str | None = None,
+        warning: str | None = None,
+    ) -> None:
+        publish = getattr(self._probe, "publish", None)
+        if callable(publish):
+            publish(
+                {
+                    "kind": "transfer.updated",
+                    "ts": time.time(),
+                    "source_id": source_id,
+                    "delivery": {
+                        "state": state,
+                        "version": version,
+                        "error": error,
+                        "warning": warning,
+                    },
+                }
+            )
+
+    def _apply_github_mirror(self, url: str) -> str:
+        mirror = self._s.github_mirror.strip()
+        if not mirror:
+            return url
+        parsed = urlparse(url)
+        if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in (
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ):
+            return f"{mirror.rstrip('/')}/{url}"
+        return url
+
     async def start(self) -> None:
         if not self._s.update_check_enabled:
             return
@@ -199,6 +271,16 @@ class Updater:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        for task in list(self._bg_tasks):
+            task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            self._bg_tasks.clear()
+        if self._http is not None:
+            http, self._http = self._http, None
+            aclose = getattr(http, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     async def _loop(self) -> None:
         # First pass runs a few minutes after boot so it does not compete with
@@ -308,36 +390,37 @@ class Updater:
     # -- checking ----------------------------------------------------------
     async def _check_github(self, source: dict[str, Any]) -> tuple[str, str, str]:
         repo = source["spec"]
-        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-            response = await client.get(
-                f"https://api.github.com/repos/{repo}/releases",
-                headers=self._github_headers(),
-                params={"per_page": 15},
-            )
-            if response.status_code == 404:
-                raise RuntimeError(f"repo not found: {repo}")
-            if response.status_code == 403:
-                body = response.text.lower()
-                remaining = response.headers.get("x-ratelimit-remaining", "")
-                reset = response.headers.get("x-ratelimit-reset", "")
-                # GitHub has two limits and both answer 403 with remaining=0 in
-                # some cases. The burst limiter only needs a short pause, while
-                # the hourly one is dead until the window rolls over. Tell them
-                # apart by the body before treating the source as blocked.
-                burst = "secondary rate limit" in body or "abuse" in body
-                if not burst and remaining.isdigit() and int(remaining) > 0:
-                    burst = True
-                if burst:
-                    self._rate_limited_until = time.time() + 60
-                    raise RuntimeError("GitHub burst limit hit, retrying in a minute")
-                if reset.isdigit():
-                    self._rate_limited_until = float(reset)
-                    when = datetime.fromtimestamp(int(reset)).strftime("%H:%M")
-                    raise RuntimeError(f"GitHub rate limit hit, resets at {when}")
-                self._rate_limited_until = time.time() + 3600
-                raise RuntimeError("GitHub rate limit hit (anonymous quota is 60/hour)")
-            response.raise_for_status()
-            releases = response.json()
+        client = self._client()
+        response = await client.get(
+            f"https://api.github.com/repos/{repo}/releases",
+            headers=self._github_headers(),
+            params={"per_page": 15},
+            timeout=20,
+        )
+        if response.status_code == 404:
+            raise RuntimeError(f"repo not found: {repo}")
+        if response.status_code == 403:
+            body = response.text.lower()
+            remaining = response.headers.get("x-ratelimit-remaining", "")
+            reset = response.headers.get("x-ratelimit-reset", "")
+            # GitHub has two limits and both answer 403 with remaining=0 in
+            # some cases. The burst limiter only needs a short pause, while
+            # the hourly one is dead until the window rolls over. Tell them
+            # apart by the body before treating the source as blocked.
+            burst = "secondary rate limit" in body or "abuse" in body
+            if not burst and remaining.isdigit() and int(remaining) > 0:
+                burst = True
+            if burst:
+                self._rate_limited_until = time.time() + 60
+                raise RuntimeError("GitHub burst limit hit, retrying in a minute")
+            if reset.isdigit():
+                self._rate_limited_until = float(reset)
+                when = datetime.fromtimestamp(int(reset)).strftime("%H:%M")
+                raise RuntimeError(f"GitHub rate limit hit, resets at {when}")
+            self._rate_limited_until = time.time() + 3600
+            raise RuntimeError("GitHub rate limit hit (anonymous quota is 60/hour)")
+        response.raise_for_status()
+        releases = response.json()
 
         info = await self.device_info()
         abis = [a for a in (info.get("abilist") or []) if a] or [
@@ -377,10 +460,15 @@ class Updater:
         Some manifests point ``apk_url`` at a landing page rather than the file,
         so only keys whose value actually ends in .apk are accepted.
         """
-        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-            response = await client.get(source["spec"])
-            response.raise_for_status()
-            data = response.json()
+        spec_url = validate_source_url(
+            source["spec"],
+            allow_private=self._s.allow_private_sources,
+            resolve_dns=True,
+        )
+        client = self._client()
+        response = await client.get(spec_url, timeout=20)
+        response.raise_for_status()
+        data = response.json()
 
         if not isinstance(data, dict):
             raise RuntimeError("manifest is not a JSON object")
@@ -399,19 +487,28 @@ class Updater:
         for key in ("apk_url", "download_url", "apk_url_backup", "apk_file", "url"):
             value = data.get(key)
             if isinstance(value, str) and value.lower().endswith(".apk"):
-                return version, value, Path(urlparse(value).path).name
+                validated = validate_source_url(
+                    value,
+                    allow_private=self._s.allow_private_sources,
+                    resolve_dns=True,
+                )
+                return version, validated, Path(urlparse(validated).path).name
 
         raise RuntimeError("manifest has no .apk download URL")
 
     async def _check_url(self, source: dict[str, Any]) -> tuple[str, str, str]:
-        url = source["spec"]
-        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-            response = await client.head(url)
-            if response.status_code in (403, 405, 501):
-                # Plenty of CDNs reject HEAD; a one-byte range GET still yields
-                # the headers without pulling the whole file.
-                response = await client.get(url, headers={"Range": "bytes=0-0"})
-            response.raise_for_status()
+        url = validate_source_url(
+            source["spec"],
+            allow_private=self._s.allow_private_sources,
+            resolve_dns=True,
+        )
+        client = self._client()
+        response = await client.head(url, timeout=20)
+        if response.status_code in (403, 405, 501):
+            # Plenty of CDNs reject HEAD; a one-byte range GET still yields
+            # the headers without pulling the whole file.
+            response = await client.get(url, headers={"Range": "bytes=0-0"}, timeout=20)
+        response.raise_for_status()
 
         version = ""
         if source["version_regex"]:
@@ -560,6 +657,7 @@ class Updater:
         self._clear_partials(source_id)
 
     async def check_and_prepare(self, source_id: int, scheduled: bool = False) -> dict[str, Any]:
+        should_deliver = False
         async with self.lock(source_id):
             result = await self.check(source_id)
             if result["error"]:
@@ -569,12 +667,60 @@ class Updater:
                 return result
             transfer = (await self._store.transfers()).get(source_id)
             if result["update_available"] and (scheduled or not self._probe.state.online):
-                await self._prepare(source, transfer, requested=False)
+                matched = matching_transfer(
+                    transfer, source["latest_version"], source["latest_url"]
+                )
+                if not (
+                    matched
+                    and matched["state"] in ("ready", "installing", "downloading")
+                ):
+                    await self._store.start_transfer(
+                        source_id,
+                        source["latest_version"],
+                        source["latest_url"],
+                        requested=bool(matched.get("requested")) if matched else False,
+                    )
+                    self._emit_transfer(
+                        source_id, "downloading", version=source["latest_version"]
+                    )
+                should_deliver = True
+                result["delivery"] = {
+                    "state": (
+                        matched["state"]
+                        if matched and matched["state"] in ("ready", "installing")
+                        else "downloading"
+                    ),
+                    "version": source["latest_version"],
+                }
             elif transfer and (transfer["version"], transfer["url"]) != (
                 source["latest_version"], source["latest_url"]
             ):
                 await self.discard(source_id)
-            return result
+        if should_deliver:
+            self._spawn(self._background_deliver(source_id, install_if_online=scheduled))
+        return result
+
+    async def _background_deliver(self, source_id: int, *, install_if_online: bool) -> None:
+        async with self.lock(source_id):
+            source = await self._store.get_source(source_id)
+            if not source or not source["enabled"]:
+                return
+            transfer = (await self._store.transfers()).get(source_id)
+            if not matching_transfer(transfer, source["latest_version"], source["latest_url"]):
+                return
+            try:
+                if transfer["state"] != "ready" or not self._cache(source_id).is_file():
+                    await self._prepare(source, transfer, requested=bool(transfer["requested"]))
+                transfer = (await self._store.transfers()).get(source_id)
+                if (
+                    install_if_online
+                    and self._probe.state.online
+                    and transfer
+                    and (source["auto_install"] or transfer["requested"])
+                ):
+                    await self._apply(source)
+            except Exception as exc:  # noqa: BLE001 - persisted to transfer state
+                log.warning("background delivery for source %s failed: %s", source_id, exc)
 
     async def _prepare(self, source: dict, transfer: dict | None, requested: bool) -> None:
         sid = source["id"]
@@ -586,11 +732,14 @@ class Updater:
             if transfer["state"] != "done":
                 requested = requested or bool(transfer["requested"])
         await self._store.start_transfer(sid, source["latest_version"], source["latest_url"], requested)
+        self._emit_transfer(sid, "downloading", version=source["latest_version"])
         try:
             await self._download(source)
             await self._store.transfer_state(sid, "ready")
+            self._emit_transfer(sid, "ready", version=source["latest_version"])
         except Exception as exc:
             await self._store.transfer_state(sid, "failed", str(exc)[:300])
+            self._emit_transfer(sid, "failed", version=source["latest_version"], error=str(exc)[:300])
             raise ValueError(f"APK download failed: {exc}") from exc
 
     async def _download(self, source: dict) -> None:
@@ -602,7 +751,16 @@ class Updater:
         # Drop any stale partial belonging to another URL or version before resuming.
         self._clear_partials(source["id"], keep=partial)
 
-        target = httpx.URL(source["latest_url"])
+        raw_url = str(source["latest_url"] or "")
+        if source["kind"] in ("json", "url"):
+            raw_url = validate_source_url(
+                raw_url,
+                allow_private=self._s.allow_private_sources,
+                resolve_dns=True,
+            )
+        else:
+            raw_url = self._apply_github_mirror(raw_url)
+        target = httpx.URL(raw_url)
         headers = {}
         if (source["kind"] == "github" and target.scheme == "https"
                 and target.host == "api.github.com" and target.port in (None, 443)):
@@ -620,36 +778,36 @@ class Updater:
                         headers["If-Range"] = str(validator)
                 except (OSError, ValueError):
                     pass
-        async with httpx.AsyncClient(timeout=600, follow_redirects=True) as client:
-            async with client.stream("GET", target, headers=headers) as response:
-                if response.status_code == 416:
-                    partial.unlink(missing_ok=True)
-                    meta_path.unlink(missing_ok=True)
-                    raise ValueError("cached partial does not match the remote file")
-                if resume_from and response.status_code != 206:
-                    # The server ignored the range (or If-Range mismatched); start fresh.
-                    resume_from = 0
-                response.raise_for_status()
-                etag = response.headers.get("etag", "").strip()
-                last_modified = response.headers.get("last-modified", "").strip()
-                if etag or last_modified:
-                    try:
-                        meta_path.write_text(
-                            json.dumps(
-                                {
-                                    "url": source["latest_url"],
-                                    "version": source["latest_version"],
-                                    "etag": etag,
-                                    "last_modified": last_modified,
-                                }
-                            ),
-                            encoding="utf-8",
-                        )
-                    except OSError:
-                        pass
-                with partial.open("ab" if resume_from else "wb") as handle:
-                    async for chunk in response.aiter_bytes(1 << 16):
-                        handle.write(chunk)
+        client = self._client()
+        async with client.stream("GET", target, headers=headers, timeout=600) as response:
+            if response.status_code == 416:
+                partial.unlink(missing_ok=True)
+                meta_path.unlink(missing_ok=True)
+                raise ValueError("cached partial does not match the remote file")
+            if resume_from and response.status_code != 206:
+                # The server ignored the range (or If-Range mismatched); start fresh.
+                resume_from = 0
+            response.raise_for_status()
+            etag = response.headers.get("etag", "").strip()
+            last_modified = response.headers.get("last-modified", "").strip()
+            if etag or last_modified:
+                try:
+                    meta_path.write_text(
+                        json.dumps(
+                            {
+                                "url": source["latest_url"],
+                                "version": source["latest_version"],
+                                "etag": etag,
+                                "last_modified": last_modified,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+            with partial.open("ab" if resume_from else "wb") as handle:
+                async for chunk in response.aiter_bytes(1 << 16):
+                    handle.write(chunk)
         try:
             info = await asyncio.to_thread(read_apk_info, partial)
         except ValueError:
@@ -668,6 +826,8 @@ class Updater:
         meta_path.unlink(missing_ok=True)
 
     async def install(self, source_id: int) -> dict[str, Any]:
+        delivery_state = "downloading"
+        delivery_version: str | None = None
         async with self.lock(source_id):
             source = await self._store.get_source(source_id)
             if not source or not source["enabled"]:
@@ -676,7 +836,7 @@ class Updater:
             same_release = bool(transfer) and (
                 transfer["version"], transfer["url"]
             ) == (source["latest_version"], source["latest_url"])
-            cached = same_release and transfer["state"] in ("ready", "installing")
+            cached = same_release and transfer["state"] in ("ready", "installing") and self._cache(source_id).is_file()
             # An install can fail for reasons unrelated to the download (TV
             # offline, verifier rejection). The cached APK is still the right
             # file, so retry it directly: a fresh check would fail whenever
@@ -697,8 +857,31 @@ class Updater:
                 if source["kind"] == "github" and not result["update_available"] and not result["unknown"]:
                     return {"ok": True, "already_current": True, "installed": result["installed"]}
                 source = await self._store.get_source(source_id)
-            await self._prepare(source, transfer, requested=True)
-            return await self._apply(source)
+                await self._store.start_transfer(
+                    source_id, source["latest_version"], source["latest_url"], requested=True
+                )
+                delivery_state = "downloading"
+                delivery_version = source["latest_version"]
+            else:
+                await self._store.request_transfer(source_id)
+                delivery_state = "queued" if self._probe.state.online else "waiting_tv"
+                delivery_version = source["latest_version"]
+
+            self._emit_transfer(source_id, delivery_state, version=delivery_version)
+
+        self._spawn(self._background_deliver(source_id, install_if_online=True))
+        return {
+            "ok": True,
+            "queued": True,
+            "source_id": source_id,
+            "requested": delivery_version,
+            "delivery": {
+                "state": delivery_state,
+                "version": delivery_version,
+                "error": None,
+                "warning": None,
+            },
+        }
 
     async def resume_transfers(self) -> None:
         for sid, transfer in (await self._store.transfers()).items():
@@ -727,6 +910,7 @@ class Updater:
         local = self._cache(sid)
         warning: str | None = None
         await self._store.transfer_state(sid, "installing")
+        self._emit_transfer(sid, "installing", version=source["latest_version"])
         try:
             info = await asyncio.to_thread(read_apk_info, local)
             if info.package != source["package"]:
@@ -738,6 +922,7 @@ class Updater:
                 if current and not subscription_has_update(source, source["latest_version"], current, {}):
                     await self._store.upsert_app(info.package, info.label, current)
                     await self.discard(sid)
+                    self._emit_transfer(sid, "done", version=source["latest_version"])
                     return {"ok": True, "already_current": True, "installed": current}
                 result = await self._deployer.install(local)
                 installed = await self.device_version(info.package)
@@ -754,6 +939,7 @@ class Updater:
             if warning:
                 # Installed fine, but the stock installer stayed disabled.
                 await self._store.transfer_state(sid, "done", None, warning)
+            self._emit_transfer(sid, "done", version=source["latest_version"], warning=warning)
             log.info(
                 "installed %s %s -> %s%s",
                 info.package,
@@ -766,8 +952,17 @@ class Updater:
             transient = isinstance(exc, (AdbServerDown, AdbTimeout, DeviceOffline)) or not self._probe.state.online
             if transient and transfer["attempts"] < 3:
                 await self._store.transfer_state(sid, "ready", str(exc)[:300])
+                self._emit_transfer(
+                    sid,
+                    "waiting_tv" if not self._probe.state.online else "ready",
+                    version=source["latest_version"],
+                    error=str(exc)[:300],
+                )
                 return waiting
             await self._store.transfer_state(sid, "failed", str(exc)[:300])
+            self._emit_transfer(
+                sid, "failed", version=source["latest_version"], error=str(exc)[:300]
+            )
             log.warning("install %s failed: %s", source["package"], exc)
             raise
         local.unlink(missing_ok=True)

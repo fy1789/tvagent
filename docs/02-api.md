@@ -111,10 +111,12 @@ Web UI 默认**不自动刷新**，点按钮才抓一次，并且总是带 `fres
 
 ### `GET /api/events`
 
-SSE。事件类型：`hello`、`device.online`、`device.offline`。15 秒无事件发一次注释帧保活。
+SSE。事件类型：`hello`、`device.online`、`device.offline`、`job.updated`、`transfer.updated`。15 秒无事件发一次注释帧保活。
 
 ```
 data: {"kind":"device.online","ts":1762598400.1,"state":{...}}
+data: {"kind":"job.updated","ts":1762598401.2,"job_id":12,"status":"running"}
+data: {"kind":"transfer.updated","ts":1762598402.3,"source_id":1,"delivery":{"state":"downloading","version":"32.80s"}}
 
 : keepalive
 ```
@@ -146,7 +148,7 @@ data: {"kind":"device.online","ts":1762598400.1,"state":{...}}
 
 ### `POST /api/install`
 
-`multipart/form-data`，字段名 `file`，必须是 `.apk`。
+`multipart/form-data`，字段名 `file`，必须是 `.apk`（校验 ZIP 魔数 `PK\x03\x04`，大小上限由 `TVAGENT_MAX_UPLOAD_MB` 控制，默认 512 MB，超限返回 413）。
 
 上传完成后立即返回，安装交给后台任务执行（`adb install` 要 10–30 秒，电视也可能中途待机）：
 
@@ -348,9 +350,11 @@ data: {"kind":"device.online","ts":1762598400.1,"state":{...}}
 ```
 
 - `kind=github`：`spec` 是 `owner/repo`，也接受完整链接（`https://github.com/owner/repo/releases` 会被自动裁成 `owner/repo`）
-- `kind=json`：`spec` 指向一个自建更新清单，形如 `{"version": "3.3.9", "apk_url": "...", "apk_url_backup": "..."}`。只接受**值以 `.apk` 结尾**的下载字段，所以清单里把落地页放在 `apk_url`、真实文件放 `apk_url_backup` 也能正确取到
-- `kind=url`：`spec` 是 APK 直链，靠 `version_regex` 从 URL 抠版本；没正则则用 ETag 指纹判断"变没变"
+- `kind=json`：`spec` 指向一个自建更新清单，形如 `{"version": "3.3.9", "apk_url": "...", "apk_url_backup": "..."}`。只接受**值以 `.apk` 结尾**的下载字段，所以清单里把落地页放在 `apk_url`、真实文件放 `apk_url_backup` 也能正确取到；仅允许 `http`/`https`，默认拦截回环/链路本地/私网地址（可通过 `TVAGENT_ALLOW_PRIVATE_SOURCES=true` 放开私网）
+- `kind=url`：`spec` 是 APK 直链，靠 `version_regex` 从 URL 抠版本；没正则则用 ETag 指纹判断"变没变"；同样受 `http`/`https` 与 SSRF 规则约束
 - `asset_pattern`：正则，选 release 里的哪个 APK
+
+`package` 必须满足合法 Android 包名格式。
 
 ### `PATCH /api/sources/{id}` / `DELETE /api/sources/{id}`
 
@@ -378,16 +382,18 @@ data: {"kind":"device.online","ts":1762598400.1,"state":{...}}
 
 ### `POST /api/sources/{id}/install`
 
-下载并安装，同步返回。实测下载 26MB + 安装约 24 秒。
+校验并触发后台异步下载与安装，HTTP 立即返回当前 `delivery` 状态（避免反代超时），后续状态通过 SSE `transfer.updated` 推送。
 
 ```json
-{"ok": true, "package": "...", "installed": "32.71", "requested": "32.71s", "steps": [...]}
+{"ok": true, "queued": true, "source_id": 1, "requested": "32.71s", "delivery": {"state": "downloading", "version": "32.71s", "error": null, "warning": null}}
 ```
 
-宿主机定期检查已启用的订阅，发现更新后按订阅缓存一份 APK 并核对清单包名。
+若已是最新版本则立即返回 `{"ok": true, "already_current": true, "installed": "32.71"}`。
+
+宿主机定期检查已启用的订阅，发现更新后在后台按订阅缓存一份 APK 并核对清单包名。
 手动订阅等待点击安装，开启自动安装或手动排队的订阅会在电视上线后核对 versionCode 并安装。
-已安装相同或更高版本会跳过安装。离线请求返回 `queued: true`。
-`GET /api/sources` 的 `delivery` 包含版本、状态和失败原因，Web 更新页每五秒刷新。
+已安装相同或更高版本会跳过安装。
+`GET /api/sources` 的 `delivery` 包含版本、状态和失败原因，前端通过 SSE 实时更新并保留低频兜底。
 任务和缓存可跨容器重启保留；完成、删除或停用订阅后清理缓存。
 
 ### 选包的三种情况

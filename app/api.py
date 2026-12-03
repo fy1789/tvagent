@@ -17,6 +17,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .adblink import AdbClient, Probe
+from .adblink.safe import valid_package, validate_source_url
 from .config import Settings
 from .domains import (
     AppManager,
@@ -271,16 +272,30 @@ async def install(
 
     dest = c.settings.upload_dir / f"{uuid4().hex}.apk"
     partial = dest.with_suffix(".part")
+    max_bytes = max(1, c.settings.max_upload_mb) * 1024 * 1024
     size = 0
+    header_checked = False
+    handle = await asyncio.to_thread(partial.open, "xb")
     try:
-        with partial.open("xb") as handle:
-            while chunk := await file.read(1024 * 1024):
-                handle.write(chunk)
-                size += len(chunk)
+        while chunk := await file.read(1024 * 1024):
+            if not header_checked:
+                header_checked = True
+                if not chunk.startswith(b"PK\x03\x04"):
+                    raise HTTPException(400, "file is not a valid APK/ZIP archive")
+            size += len(chunk)
+            if size > max_bytes:
+                raise HTTPException(
+                    413, f"APK exceeds maximum upload size ({c.settings.max_upload_mb} MB)"
+                )
+            await asyncio.to_thread(handle.write, chunk)
+        await asyncio.to_thread(handle.close)
+        handle = None
         if size == 0:
             raise HTTPException(400, "empty upload")
-        partial.replace(dest)
+        await asyncio.to_thread(partial.replace, dest)
     finally:
+        if handle is not None:
+            await asyncio.to_thread(handle.close)
         partial.unlink(missing_ok=True)
 
     if not c.probe.state.online and not queue:
@@ -291,6 +306,9 @@ async def install(
 
     job_id = await c.store.enqueue(
         "install", {"path": str(dest), "name": file.filename, "unique_upload": True}
+    )
+    c.probe.publish(
+        {"kind": "job.updated", "ts": time.time(), "job_id": job_id, "status": "pending"}
     )
     request.app.state.queue_wakeup.set()
     return {
@@ -468,10 +486,14 @@ async def add_source(body: SourceIn, c: Ctx = Depends(ctx)) -> dict[str, Any]:
         raise HTTPException(400, "kind must be 'github', 'json' or 'url'")
     if not body.package.strip() or not body.spec.strip():
         raise HTTPException(400, "package and spec are required")
+    package = valid_package(body.package)
+    spec = _normalize_spec(body.kind, body.spec)
+    if body.kind in ("json", "url"):
+        spec = validate_source_url(spec, allow_private=c.settings.allow_private_sources)
     source_id = await c.store.add_source(
-        package=body.package.strip(),
+        package=package,
         kind=body.kind,
-        spec=_normalize_spec(body.kind, body.spec),
+        spec=spec,
         asset_pattern=body.asset_pattern.strip(),
         version_regex=body.version_regex.strip(),
         include_prerelease=body.include_prerelease,
@@ -490,9 +512,28 @@ async def check_all_sources(c: Ctx = Depends(ctx)) -> dict[str, Any]:
 async def patch_source(
     source_id: int, body: SourcePatch, c: Ctx = Depends(ctx)
 ) -> dict[str, Any]:
+    existing = await c.store.get_source(source_id)
+    if not existing:
+        raise HTTPException(404, f"source {source_id} not found")
     fields = body.model_dump(exclude_none=True)
     if not fields:
         raise HTTPException(400, "nothing to update")
+    if "kind" in fields and fields["kind"] not in ("github", "json", "url"):
+        raise HTTPException(400, "kind must be 'github', 'json' or 'url'")
+    if "package" in fields:
+        fields["package"] = valid_package(fields["package"])
+    effective_kind = fields.get("kind", existing["kind"])
+    if "spec" in fields or "kind" in fields:
+        raw_spec = fields.get("spec", existing["spec"])
+        normalized = _normalize_spec(effective_kind, raw_spec)
+        if effective_kind in ("json", "url"):
+            normalized = validate_source_url(
+                normalized, allow_private=c.settings.allow_private_sources
+            )
+        fields["spec"] = normalized
+    for key in ("asset_pattern", "version_regex"):
+        if key in fields:
+            fields[key] = fields[key].strip()
     for key in ("include_prerelease", "auto_install", "enabled"):
         if key in fields:
             fields[key] = int(bool(fields[key]))

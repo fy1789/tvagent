@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import shlex
 import signal
 from typing import Sequence
 
@@ -66,6 +68,10 @@ DENIED_VERBS = frozenset(
     }
 )
 
+# Pure local adb server read-only verbs that do not touch the device stream
+# and therefore should not queue behind slow installs or APK pulls.
+LOCAL_READONLY_VERBS = frozenset({"get-state", "devices", "version"})
+
 # Shell commands that must never reach the device.
 DENIED_SHELL_PREFIXES = (
     "reboot",
@@ -77,6 +83,35 @@ DENIED_SHELL_PREFIXES = (
     "settings put secure adb",
     "rm -rf /",
 )
+
+_SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\r\n`])")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+
+
+def _normalize_shell_segment(segment: str) -> str:
+    text = segment.strip()
+    if not text:
+        return ""
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+        tokens.pop(0)
+    if not tokens:
+        return ""
+    # Strip directory prefix from the executable (e.g. /system/bin/reboot -> reboot).
+    tokens[0] = tokens[0].rsplit("/", 1)[-1]
+    return " ".join(tokens).lower()
+
+
+def _iter_shell_segments(command: str) -> list[str]:
+    segments: list[str] = []
+    # Also inspect command substitutions like $(reboot).
+    for match in re.finditer(r"\$\(([^)]*)\)", command):
+        segments.extend(_SHELL_SPLIT_RE.split(match.group(1)))
+    segments.extend(_SHELL_SPLIT_RE.split(command))
+    return segments
 
 
 class AdbClient:
@@ -95,10 +130,24 @@ class AdbClient:
             raise CommandForbidden(f"verb not in allowlist: {verb}")
 
         if verb in ("shell", "exec-out") and len(args) > 1:
-            joined = " ".join(args[1:]).strip().lower()
-            for prefix in DENIED_SHELL_PREFIXES:
-                if joined.startswith(prefix):
-                    raise CommandForbidden(f"shell command refused: {prefix}")
+            joined = " ".join(args[1:]).strip()
+            for raw_seg in _iter_shell_segments(joined):
+                norm = _normalize_shell_segment(raw_seg)
+                if not norm:
+                    continue
+                for prefix in DENIED_SHELL_PREFIXES:
+                    if norm == prefix or norm.startswith(prefix + " ") or (
+                        prefix.endswith("/") and norm.startswith(prefix)
+                    ) or norm.startswith(prefix + "."):
+                        raise CommandForbidden(f"shell command refused: {prefix}")
+                    # Also match `settings put global adb_enabled ...` / `setprop service.adb...`
+                    if prefix in (
+                        "setprop service.adb",
+                        "setprop persist.adb",
+                        "settings put global adb",
+                        "settings put secure adb",
+                    ) and norm.startswith(prefix):
+                        raise CommandForbidden(f"shell command refused: {prefix}")
 
     async def server_alive(self) -> bool:
         try:
@@ -151,7 +200,7 @@ class AdbClient:
         limit = timeout if timeout is not None else self._s.cmd_timeout
         argv = self._argv(args, serial)
 
-        async with self._lock:
+        async def _exec() -> tuple[asyncio.subprocess.Process, bytes, bytes]:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
@@ -164,6 +213,13 @@ class AdbClient:
             except asyncio.TimeoutError:
                 self._reap(proc)
                 raise AdbTimeout(f"adb {' '.join(args)[:80]} exceeded {limit}s")
+            return proc, out, err
+
+        if args[0] in LOCAL_READONLY_VERBS:
+            proc, out, err = await _exec()
+        else:
+            async with self._lock:
+                proc, out, err = await _exec()
 
         if check and proc.returncode != 0:
             detail = (err or out).decode("utf-8", "replace").strip()

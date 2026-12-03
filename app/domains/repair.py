@@ -45,6 +45,7 @@ class Repairer:
         self._adb = adb
         self._probe = probe
         self._deployer = deployer
+        self._repair_lock = asyncio.Lock()
 
     async def _port_open(self) -> bool:
         try:
@@ -70,12 +71,7 @@ class Repairer:
         """
         server_ok = await self._adb.server_alive()
         port_ok = await self._port_open()
-        adb_state = "unknown"
-        if server_ok and port_ok:
-            adb_state = await self._adb.get_state()
-        elif server_ok:
-            # Still ask: adb may hold a stale transport it can report on.
-            adb_state = await self._adb.get_state()
+        adb_state = await self._adb.get_state() if server_ok else "unknown"
 
         healthy = server_ok and port_ok and adb_state == "device"
 
@@ -159,46 +155,51 @@ class Repairer:
 
     async def repair(self) -> dict[str, Any]:
         """Run the host's tv_connect.sh and re-diagnose."""
-        if not await self._adb.server_alive():
-            raise RuntimeError(
-                "宿主 adb server 不可用，修复脚本同样依赖它；"
-                "请先在宿主机上检查 adb server"
+        if self._repair_lock.locked():
+            raise ValueError("已有修复任务正在运行，请稍候")
+
+        async with self._repair_lock:
+            if not await self._adb.server_alive():
+                raise RuntimeError(
+                    "宿主 adb server 不可用，修复脚本同样依赖它；"
+                    "请先在宿主机上检查 adb server"
+                )
+
+            argv = [
+                "ssh",
+                "-i",
+                self._s.host_ssh_key,
+                *SSH_OPTS,
+                f"{self._s.host_ssh_user}@{self._s.host_addr}",
+                self._s.repair_script,
+            ]
+
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
+            try:
+                out, err = await asyncio.wait_for(
+                    proc.communicate(), timeout=self._s.repair_timeout
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError(f"修复脚本超过 {self._s.repair_timeout:.0f}s 未返回") from None
 
-        argv = [
-            "ssh",
-            "-i",
-            self._s.host_ssh_key,
-            *SSH_OPTS,
-            f"{self._s.host_ssh_user}@{self._s.host_addr}",
-            self._s.repair_script,
-        ]
+            script_output = out.decode("utf-8", "replace").strip()
+            error_output = err.decode("utf-8", "replace").strip()
+            if proc.returncode != 0 and not script_output:
+                raise RuntimeError(error_output[:300] or f"ssh exited with {proc.returncode}")
 
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            out, err = await asyncio.wait_for(
-                proc.communicate(), timeout=self._s.repair_timeout
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            raise RuntimeError(f"修复脚本超过 {self._s.repair_timeout:.0f}s 未返回") from None
-
-        script_output = out.decode("utf-8", "replace").strip()
-        error_output = err.decode("utf-8", "replace").strip()
-        if proc.returncode != 0 and not script_output:
-            raise RuntimeError(error_output[:300] or f"ssh exited with {proc.returncode}")
-
-        # tv_connect.sh prints exactly one status word on success paths.
-        await asyncio.sleep(1)
-        diagnosis = await self.diagnose()
-        return {
-            "script_output": script_output,
-            "error_output": error_output,
-            "fixed": diagnosis["healthy"],
-            "diagnosis": diagnosis,
-        }
+            # tv_connect.sh prints exactly one status word on success paths.
+            await asyncio.sleep(1)
+            await self._probe.refresh_now()
+            diagnosis = await self.diagnose()
+            return {
+                "script_output": script_output,
+                "error_output": error_output,
+                "fixed": diagnosis["healthy"],
+                "diagnosis": diagnosis,
+            }

@@ -39,6 +39,7 @@ function handleUnauthorized() {
   statusEvents?.close();
   statusEvents = null;
   clearTimeout(jobsTimer);
+  clearTimeout(sourcesTimer);
   clearTimeout(logTimer);
   clearTimeout(trackTimer);
   clearTimeout(rateTimer);
@@ -262,11 +263,17 @@ function stopStatusRefresh() {
   statusRequest = null;
 }
 
+function sseConnected() {
+  return Boolean(statusEvents && statusEvents.readyState === EventSource.OPEN);
+}
+
 function syncStatusVisibility() {
   if (document.hidden) {
     stopStatusRefresh();
     statusEvents?.close();
     statusEvents = null;
+    clearTimeout(jobsTimer);
+    clearTimeout(sourcesTimer);
     return;
   }
   if (!statusEvents && window.EventSource) {
@@ -274,7 +281,21 @@ function syncStatusVisibility() {
     statusEvents = events;
     events.onmessage = ({ data }) => {
       if (events !== statusEvents) return;
-      const { kind, state } = JSON.parse(data);
+      const evt = JSON.parse(data);
+      const { kind, state } = evt;
+      if (kind === "job.updated") {
+        if (activePane === "apps") loadInstallJobs();
+        if (activeTrackJob && evt.job_id === activeTrackJob.jobId) {
+          activeTrackJob.trigger();
+        }
+        if (evt.status === "done" && activePane === "apps") loadApps();
+        return;
+      }
+      if (kind === "transfer.updated") {
+        if (activePane === "updates") loadSources();
+        if (evt.delivery?.state === "done" && activePane === "apps") loadApps();
+        return;
+      }
       if (!state) return;
       if (state.online) {
         if (kind === "device.online") stopStatusRefresh();
@@ -556,7 +577,8 @@ async function loadInstallJobs() {
   } finally {
     jobsBusy = false;
     if (activePane === "apps" && !document.hidden) {
-      jobsTimer = setTimeout(loadInstallJobs, 5000);
+      // SSE job.updated drives immediate updates; keep only a slow safety poll.
+      jobsTimer = setTimeout(loadInstallJobs, sseConnected() ? 30000 : 10000);
     }
   }
 }
@@ -594,6 +616,7 @@ function installFailed(message) {
 }
 
 let trackTimer = null;
+let activeTrackJob = null;
 
 function trackJob(jobId) {
   clearTimeout(trackTimer);
@@ -601,8 +624,10 @@ function trackJob(jobId) {
   const target = $("installResult");
 
   const tick = async () => {
+    clearTimeout(trackTimer);
     if (Date.now() - started > 5 * 60 * 1000) {
       installing = false;
+      activeTrackJob = null;
       $("installBtn").disabled = false;
       $("clearBtn").disabled = false;
       installFailed("任务超时，请到排队记录里查看结果");
@@ -613,6 +638,7 @@ function trackJob(jobId) {
       const job = jobs.find((item) => item.id === jobId);
       if (!job) {
         installing = false;
+        activeTrackJob = null;
         $("installBtn").disabled = false;
         $("clearBtn").disabled = false;
         installFailed(`任务 #${jobId} 已不存在`);
@@ -627,6 +653,7 @@ function trackJob(jobId) {
         (job.warning ? `<div class="warn">${escapeHtml(job.warning)}</div>` : "");
       if (job.status === "done" || job.status === "failed") {
         installing = false;
+        activeTrackJob = null;
         $("installBtn").disabled = false;
         $("clearBtn").disabled = false;
         $("progressWrap").hidden = true;
@@ -640,11 +667,12 @@ function trackJob(jobId) {
         }
         return;
       }
-      trackTimer = setTimeout(tick, 2000);
+      trackTimer = setTimeout(tick, sseConnected() ? 10000 : 3000);
     } catch {
-      trackTimer = setTimeout(tick, 4000);
+      trackTimer = setTimeout(tick, 6000);
     }
   };
+  activeTrackJob = { jobId, trigger: tick };
   tick();
 }
 
@@ -843,9 +871,14 @@ function renderRateBanner(rate) {
 
 let subscribedPackages = new Set();
 let sourcesLoading = false;
-setInterval(() => {
-  if (activePane === "updates" && !document.hidden && !sourcesLoading) loadSources();
-}, 5000);
+let sourcesTimer = null;
+
+function scheduleSourcesFallback() {
+  clearTimeout(sourcesTimer);
+  if (activePane === "updates" && !document.hidden) {
+    sourcesTimer = setTimeout(loadSources, sseConnected() ? 30000 : 12000);
+  }
+}
 
 // Fill the package picker from the installed app list. Typing still works, so
 // an app that is not installed yet can be subscribed ahead of time.
@@ -892,6 +925,7 @@ async function loadSources() {
     $("sourceList").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
   } finally {
     sourcesLoading = false;
+    scheduleSourcesFallback();
   }
 }
 
@@ -918,11 +952,13 @@ async function checkSource(id, btn) {
 
 async function installSource(id, btn) {
   btn.disabled = true;
-  btn.textContent = "更新中…";
+  btn.textContent = "提交中…";
   try {
     const result = await api(`/api/sources/${id}/install`, { method: "POST" });
-    if (result.queued) toast("已缓存，等待安装");
-    else if (result.already_current) toast("已是最新");
+    if (result.already_current) toast("已是最新");
+    else if (result.delivery?.state) {
+      toast(deliveryLabels[result.delivery.state] || "已转入后台执行");
+    } else if (result.queued) toast("已转入后台下载/安装");
     else toast(`已完成，设备版本 ${result.installed}`);
     await loadSources();
   } catch (err) {

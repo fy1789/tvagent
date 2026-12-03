@@ -8,8 +8,11 @@ through :func:`quote_arg`. The device-side shell is a real ``sh``: an unquoted
 
 from __future__ import annotations
 
+import ipaddress
 import re
+import socket
 from shlex import quote
+from urllib.parse import urlparse
 
 # Android package names: at least two segments, letters first, no separators
 # that a shell would interpret.
@@ -35,3 +38,49 @@ def valid_component(value: str) -> str:
 def quote_arg(value: str) -> str:
     """Single-quote a value so the device shell treats it as one literal word."""
     return quote(str(value))
+
+
+def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> bool:
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return True
+    if not allow_private and ip.is_private:
+        return True
+    return False
+
+
+def validate_source_url(url: str, *, allow_private: bool = False, resolve_dns: bool = False) -> str:
+    """Validate an http(s) URL for update sources and guard against SSRF."""
+    value = url.strip()
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("source URL must use http or https with a valid host")
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("source URL host is empty")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("loopback source URLs are not allowed")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if _ip_is_blocked(ip, allow_private=allow_private):
+            raise ValueError(f"source URL host is not allowed: {host}")
+    elif resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            addr = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+            except ValueError:
+                continue
+            if _ip_is_blocked(resolved_ip, allow_private=allow_private):
+                raise ValueError(f"source URL resolves to a blocked address: {addr}")
+
+    return value
