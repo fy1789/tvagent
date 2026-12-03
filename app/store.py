@@ -76,6 +76,13 @@ CREATE TABLE IF NOT EXISTS kv (
     value      TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS snapshots (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT    NOT NULL,
+    created_at REAL    NOT NULL,
+    data       TEXT    NOT NULL
+);
 """
 
 
@@ -395,6 +402,47 @@ class Store:
 
     async def delete_kv(self, key: str) -> None:
         await self._write("DELETE FROM kv WHERE key=?", (key,))
+
+    # -- snapshots ---------------------------------------------------------
+    async def add_snapshot(self, name: str, data: dict[str, Any]) -> int:
+        return await self._write(
+            "INSERT INTO snapshots(name, created_at, data) VALUES (?,?,?)",
+            (name, time.time(), json.dumps(data, ensure_ascii=False)),
+        )
+
+    async def list_snapshots(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = await self._read(
+            "SELECT id, name, created_at, data FROM snapshots ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+        out = []
+        for row in rows:
+            data = json.loads(row["data"])
+            out.append(
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "created_at": row["created_at"],
+                    "summary": {
+                        "home": data.get("home"),
+                        "disabled_count": len(data.get("apps_disabled") or []),
+                        "settings_count": len(data.get("settings") or {}),
+                        "sources_count": len(data.get("sources") or []),
+                    },
+                }
+            )
+        return out
+
+    async def get_snapshot(self, snapshot_id: int) -> dict[str, Any] | None:
+        rows = await self._read("SELECT * FROM snapshots WHERE id=?", (snapshot_id,))
+        if not rows:
+            return None
+        row = dict(rows[0])
+        row["data"] = json.loads(row["data"])
+        return row
+
+    async def delete_snapshot(self, snapshot_id: int) -> None:
+        await self._write("DELETE FROM snapshots WHERE id=?", (snapshot_id,))
 
     # -- maintenance -------------------------------------------------------
     async def prune_history(

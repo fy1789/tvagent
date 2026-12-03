@@ -40,17 +40,19 @@ class Repairer:
         adb: AdbClient,
         probe: Probe,
         deployer: Deployer | None = None,
+        notifier: Any = None,
     ) -> None:
         self._s = settings
         self._adb = adb
         self._probe = probe
         self._deployer = deployer
+        self._notifier = notifier
         self._repair_lock = asyncio.Lock()
 
-    async def _port_open(self) -> bool:
+    async def _tcp_open(self, host: str, port: int) -> bool:
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self._s.device_ip, self._s.device_port),
+                asyncio.open_connection(host, port),
                 timeout=self._s.probe_tcp_timeout,
             )
         except (OSError, asyncio.TimeoutError):
@@ -61,6 +63,23 @@ class Repairer:
         except OSError:
             pass
         return True
+
+    async def _port_open(self) -> bool:
+        return await self._tcp_open(self._s.device_ip, self._s.device_port)
+
+    @staticmethod
+    def _parse_host_port(addr: str) -> tuple[str, int] | None:
+        raw = addr.strip()
+        if not raw or ":" not in raw:
+            return None
+        host, port_str = raw.rsplit(":", 1)
+        host = host.strip().strip("[]")
+        if not host or not port_str.isdigit():
+            return None
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        return host, port
 
     async def diagnose(self) -> dict[str, Any]:
         """Probe each layer independently and explain what broke.
@@ -112,6 +131,23 @@ class Repairer:
                 "detail": adb_state,
             },
         ]
+
+        arcadia_target = self._parse_host_port(self._s.arcadia_addr)
+        if arcadia_target is not None:
+            a_host, a_port = arcadia_target
+            arcadia_ok = await self._tcp_open(a_host, a_port)
+            checks.append(
+                {
+                    "key": "arcadia",
+                    "label": "宿主 Arcadia",
+                    "ok": arcadia_ok,
+                    "detail": (
+                        f"{a_host}:{a_port} 正常"
+                        if arcadia_ok
+                        else f"{a_host}:{a_port} 无响应（连接守护任务可能已停摆）"
+                    ),
+                }
+            )
 
         verifier_disabled: list[str] = []
         if healthy and self._deployer is not None:
@@ -186,17 +222,30 @@ class Repairer:
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
-                raise RuntimeError(f"修复脚本超过 {self._s.repair_timeout:.0f}s 未返回") from None
+                msg = f"修复脚本超过 {self._s.repair_timeout:.0f}s 未返回"
+                if self._notifier:
+                    await self._notifier.notify("repair.failed", "连接修复超时", msg)
+                raise RuntimeError(msg) from None
 
             script_output = out.decode("utf-8", "replace").strip()
             error_output = err.decode("utf-8", "replace").strip()
             if proc.returncode != 0 and not script_output:
-                raise RuntimeError(error_output[:300] or f"ssh exited with {proc.returncode}")
+                msg = error_output[:300] or f"ssh exited with {proc.returncode}"
+                if self._notifier:
+                    await self._notifier.notify("repair.failed", "连接修复失败", msg)
+                raise RuntimeError(msg)
 
             # tv_connect.sh prints exactly one status word on success paths.
             await asyncio.sleep(1)
             await self._probe.refresh_now()
             diagnosis = await self.diagnose()
+            if not diagnosis["healthy"] and self._notifier:
+                await self._notifier.notify(
+                    "repair.failed",
+                    "连接修复未生效",
+                    f"{script_output or '无输出'} · {diagnosis['verdict']}",
+                    data={"script_output": script_output, "verdict": diagnosis["verdict"]},
+                )
             return {
                 "script_output": script_output,
                 "error_output": error_output,

@@ -171,12 +171,14 @@ class Updater:
         probe: Probe,
         store: Store,
         deployer: Deployer,
+        notifier: Any = None,
     ) -> None:
         self._s = settings
         self._adb = adb
         self._probe = probe
         self._store = store
         self._deployer = deployer
+        self._notifier = notifier
         self._abi = ""
         self._info: dict[str, Any] | None = None
         self._task: asyncio.Task | None = None
@@ -698,6 +700,15 @@ class Updater:
                 await self.discard(source_id)
         if should_deliver:
             self._spawn(self._background_deliver(source_id, install_if_online=scheduled))
+        if scheduled and result.get("update_available") and self._notifier:
+            latest = result.get("latest") or ""
+            await self._notifier.notify(
+                "update.available",
+                f"发现新版本：{result['package']}",
+                f"{result.get('installed') or '未安装'} -> {latest}",
+                data={"source_id": source_id, "package": result["package"], "latest": latest},
+                dedupe_key=f"avail:{source_id}:{latest}",
+            )
         return result
 
     async def _background_deliver(self, source_id: int, *, install_if_online: bool) -> None:
@@ -912,7 +923,8 @@ class Updater:
         await self._store.transfer_state(sid, "installing")
         self._emit_transfer(sid, "installing", version=source["latest_version"])
         try:
-            info = await asyncio.to_thread(read_apk_info, local)
+            icon_dest = self._s.icons_dir / f"{source['package']}.png"
+            info = await asyncio.to_thread(read_apk_info, local, icon_out=icon_dest)
             if info.package != source["package"]:
                 raise ValueError(f"expected {source['package']}, APK contains {info.package}")
             if source["kind"] == "github":
@@ -940,6 +952,20 @@ class Updater:
                 # Installed fine, but the stock installer stayed disabled.
                 await self._store.transfer_state(sid, "done", None, warning)
             self._emit_transfer(sid, "done", version=source["latest_version"], warning=warning)
+            if self._notifier:
+                if warning:
+                    await self._notifier.notify(
+                        "verifier.disabled",
+                        "严重告警：系统安装器未恢复",
+                        f"更新 {info.package} 后安装器未恢复：{warning}",
+                        data={"package": info.package, "warning": warning},
+                    )
+                await self._notifier.notify(
+                    "update.succeeded",
+                    f"应用更新成功：{info.label or info.package}",
+                    f"{info.package} 已更新至 {installed}",
+                    data={"source_id": sid, "package": info.package, "installed": installed},
+                )
             log.info(
                 "installed %s %s -> %s%s",
                 info.package,
@@ -963,6 +989,13 @@ class Updater:
             self._emit_transfer(
                 sid, "failed", version=source["latest_version"], error=str(exc)[:300]
             )
+            if self._notifier:
+                await self._notifier.notify(
+                    "update.failed",
+                    f"应用更新失败：{source['package']}",
+                    str(exc)[:300],
+                    data={"source_id": sid, "package": source["package"], "version": source["latest_version"]},
+                )
             log.warning("install %s failed: %s", source["package"], exc)
             raise
         local.unlink(missing_ok=True)

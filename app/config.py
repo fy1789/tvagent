@@ -80,6 +80,10 @@ class Settings(BaseSettings):
     host_ssh_key: str = "/ssh/id_tv"
     repair_script: str = "/opt/tvctl/tv_connect.sh"
     repair_timeout: float = 90.0
+    # Optional host:port for Arcadia liveness probe in /api/diagnose. Empty skips it.
+    arcadia_addr: str = "127.0.0.1:5678"
+    # Optional webhook URL for high-value alerts (verifier left disabled, updates, repair failure).
+    webhook_url: str = ""
 
     @property
     def serial(self) -> str:
@@ -97,8 +101,18 @@ class Settings(BaseSettings):
     def media_dir(self) -> Path:
         return self.data_dir / "media"
 
+    @property
+    def icons_dir(self) -> Path:
+        return self.data_dir / "icons"
+
     def ensure_dirs(self) -> None:
-        for path in (self.data_dir, self.upload_dir, self.logcat_dir, self.media_dir):
+        for path in (
+            self.data_dir,
+            self.upload_dir,
+            self.logcat_dir,
+            self.media_dir,
+            self.icons_dir,
+        ):
             path.mkdir(parents=True, exist_ok=True)
 
 

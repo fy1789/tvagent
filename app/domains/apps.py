@@ -39,6 +39,7 @@ class AppManager:
         ok = "Success" in text
         if ok:
             await self._store.forget_app(package)
+            (self._s.icons_dir / f"{package}.png").unlink(missing_ok=True)
         return {"package": package, "ok": ok, "output": text[:300]}
 
     async def set_enabled(self, package: str, enabled: bool) -> dict[str, Any]:
@@ -63,4 +64,13 @@ class AppManager:
         )
         text = out.decode("utf-8", "replace").strip()
         ok = "Success" in text
+        return {"package": package, "ok": ok, "output": text[:300]}
+
+    async def force_stop(self, package: str) -> dict[str, Any]:
+        package = await self._require_third_party(package)
+        out = await self._adb.run(
+            ["shell", f"am force-stop {quote_arg(package)}"], timeout=20, check=False
+        )
+        text = out.decode("utf-8", "replace").strip()
+        ok = "Error" not in text and "Exception" not in text
         return {"package": package, "ok": ok, "output": text[:300]}

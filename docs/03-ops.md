@@ -102,6 +102,8 @@ ssh my-debian2 "cd /opt/tvagent && sed -i 's/^TVAGENT_LOGCAT_FILTER=.*/TVAGENT_L
 | `TVAGENT_HTTP_PROXY` | 空 | 更新检查与 APK 下载使用的可选 HTTP/HTTPS 代理 |
 | `TVAGENT_GITHUB_MIRROR` | 空 | 可选 GitHub Release 下载镜像前缀（如 `https://ghfast.top`） |
 | `TVAGENT_ALLOW_PRIVATE_SOURCES` | `false` | 是否允许 `json`/`url` 订阅源访问私网地址（回环与链路本地始终拦截） |
+| `TVAGENT_ARCADIA_ADDR` | `127.0.0.1:5678` | `/api/diagnose` 探活宿主 Arcadia 端口的地址，留空跳过 |
+| `TVAGENT_WEBHOOK_URL` | 空 | 可选 Webhook 通知地址，仅对高价值事件推送（安装器未恢复告警、更新结果/新版本、修复失败） |
 
 `PUT /api/schedule` 可以在不改 `.env` 的情况下调整待机时间，并持久化到 SQLite `kv` 表（容器重启后保持生效；从未通过接口设置时回退 `TVAGENT_SLEEP_AT`）。
 

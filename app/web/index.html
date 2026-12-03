@@ -51,7 +51,11 @@
         <button class="btn-shot" id="shotBtn">截取画面</button>
         <p class="overlay-note" id="shotNote">点了才抓，不自动刷新</p>
       </div>
-      <span class="reshot">点击重新截取</span>
+      <div class="screen-bar">
+        <button class="screen-pill" id="tapModeBtn" type="button" title="开启后点击画面将模拟触摸电视">点击重截</button>
+        <button class="screen-pill" id="reshotBtn" type="button">重截</button>
+      </div>
+      <span class="tap-dot" id="tapDot" hidden></span>
     </div>
 
     <div class="card pad">
@@ -62,26 +66,42 @@
       </div>
 
       <div class="dpad">
-        <button class="key up" data-key="up">▲</button>
-        <button class="key left" data-key="left">◀</button>
+        <button class="key up" data-key="up" data-repeat="1">▲</button>
+        <button class="key left" data-key="left" data-repeat="1">◀</button>
         <button class="key ok" data-key="ok">OK</button>
-        <button class="key right" data-key="right">▶</button>
-        <button class="key down" data-key="down">▼</button>
+        <button class="key right" data-key="right" data-repeat="1">▶</button>
+        <button class="key down" data-key="down" data-repeat="1">▼</button>
       </div>
+
+      <details class="mini-panel" id="gestureWrap">
+        <summary>滑动手势板（上下左右滑 / 轻点 OK）</summary>
+        <div class="touchpad" id="touchpad">在此滑动控制方向，轻点确认</div>
+      </details>
 
       <div class="row row-3">
         <button class="key" data-key="back">返回</button>
         <button class="key" data-key="home">主页</button>
         <button class="key" data-key="menu">菜单</button>
       </div>
+      <div class="row row-4">
+        <button class="key" data-key="rewind" data-repeat="1">快退</button>
+        <button class="key" data-key="fast_forward" data-repeat="1">快进</button>
+        <button class="key" data-key="tv_input">信号源</button>
+        <button class="key" data-key="settings">设置</button>
+      </div>
       <div class="row row-3">
-        <button class="key" data-key="vol_down">音量 −</button>
+        <button class="key" data-key="vol_down" data-repeat="1">音量 −</button>
         <button class="key" data-key="mute">静音</button>
-        <button class="key" data-key="vol_up">音量 +</button>
+        <button class="key" data-key="vol_up" data-repeat="1">音量 +</button>
+      </div>
+      <div class="vol-row">
+        <span class="vol-lbl">音量</span>
+        <input type="range" id="volSlider" min="0" max="100" value="0" aria-label="音量滑块">
+        <span class="vol-val" id="volVal">—</span>
       </div>
 
       <form class="typebar" id="typeForm">
-        <input id="typeInput" placeholder="向电视输入文字（仅 ASCII）" autocomplete="off">
+        <input id="typeInput" placeholder="向电视输入文字（装有 ADBKeyboard 时支持中文）" autocomplete="off">
         <button class="key" type="submit">发送</button>
       </form>
 
@@ -133,6 +153,9 @@
           <span class="count" id="appCount"></span>
           <button class="key small" id="refreshAppsBtn" title="重新拉取全部 APK 解析名称和版本">刷新缓存</button>
         </div>
+      </div>
+      <div class="inline-form">
+        <input id="appSearch" type="search" placeholder="搜索应用名或包名…" autocomplete="off">
       </div>
       <div class="grid" id="appList"></div>
     </div>
@@ -239,6 +262,20 @@
         <button class="key small primary" type="submit" id="homeSetBtn">设为主桌面</button>
       </form>
       <div class="result" id="homeResult"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>配置快照与回滚</h3>
+        <button class="key small" id="snapRefreshBtn">刷新</button>
+      </div>
+      <form class="inline-form" id="snapCreateForm">
+        <input id="snapName" placeholder="快照备注（留空自动按时间命名）" autocomplete="off">
+        <button class="key small primary" type="submit" id="snapCreateBtn">保存当前快照</button>
+      </form>
+      <div class="note">包含默认桌面、第三方应用启停、关键系统设置、关键 appops 与订阅源清单（uid=2000 权限内）。</div>
+      <div class="src-list" id="snapList" style="margin-top:10px"></div>
+      <div class="result" id="snapDiffOut"></div>
     </div>
 
     <div class="card">

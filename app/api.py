@@ -28,8 +28,10 @@ from .domains import (
     Observer,
     Pusher,
     Repairer,
+    SnapshotManager,
     Updater,
 )
+from .notify import Notifier
 from .store import Store
 from .domains.updates import installed_release, matching_transfer, subscription_has_update
 
@@ -48,6 +50,8 @@ class Ctx:
     updater: Updater
     repairer: Repairer
     apps: AppManager
+    snapshots: SnapshotManager
+    notifier: Notifier
     store: Store
 
 
@@ -89,6 +93,24 @@ class PushIn(BaseModel):
 
 class ScreenIn(BaseModel):
     on: bool
+
+
+class TapIn(BaseModel):
+    x: int = Field(ge=0, le=7680)
+    y: int = Field(ge=0, le=4320)
+
+
+class VolumeIn(BaseModel):
+    level: int = Field(ge=0, le=100)
+    stream: int = 3
+
+
+class SnapshotCreateIn(BaseModel):
+    name: str = Field(default="", max_length=120)
+
+
+class SnapshotRestoreIn(BaseModel):
+    sections: list[str]
 
 
 class SourceIn(BaseModel):
@@ -138,10 +160,14 @@ async def screenshot(
     payload, mime = await c.observer.screenshot(
         width=max(0, min(width, 3840)), raw=raw, fresh=fresh
     )
+    headers = {"Cache-Control": "no-store"}
+    if c.observer.last_frame_size:
+        headers["X-Device-Width"] = str(c.observer.last_frame_size[0])
+        headers["X-Device-Height"] = str(c.observer.last_frame_size[1])
     return Response(
         content=payload,
         media_type=mime,
-        headers={"Cache-Control": "no-store"},
+        headers=headers,
     )
 
 
@@ -156,18 +182,34 @@ async def apps(c: Ctx = Depends(ctx)) -> dict[str, Any]:
     installed = await c.observer.apps()
     labels = await c.store.app_labels()
     versions = await c.store.app_versions()
+    icons_dir = c.settings.icons_dir
     items = [
         {
             "package": item["package"],
             "label": labels.get(item["package"]),
             "version": versions.get(item["package"]),
             "disabled": bool(item.get("disabled", False)),
+            "icon": (icons_dir / f"{item['package']}.png").is_file(),
         }
         for item in installed
     ]
     items.sort(key=lambda item: (item["label"] or "~").lower())
     missing = sum(1 for item in items if not item["label"])
     return {"apps": items, "total": len(items), "missing_labels": missing}
+
+
+@router.get("/apps/{package}/icon")
+async def app_icon(package: str, c: Ctx = Depends(ctx)) -> Response:
+    pkg = valid_package(package)
+    icon_path = c.settings.icons_dir / f"{pkg}.png"
+    if not icon_path.is_file():
+        raise HTTPException(404, "icon not cached")
+    data = await asyncio.to_thread(icon_path.read_bytes)
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @router.post("/apps/refresh")
@@ -243,6 +285,16 @@ async def screen(body: ScreenIn, c: Ctx = Depends(ctx)) -> dict[str, Any]:
     return await c.controller.screen(body.on)
 
 
+@router.post("/tap")
+async def tap(body: TapIn, c: Ctx = Depends(ctx)) -> dict[str, Any]:
+    return await c.controller.tap(body.x, body.y)
+
+
+@router.post("/volume")
+async def volume(body: VolumeIn, c: Ctx = Depends(ctx)) -> dict[str, Any]:
+    return await c.controller.set_volume(body.level, body.stream)
+
+
 # -- apps -----------------------------------------------------------------
 @router.post("/apps/{package}/uninstall")
 async def app_uninstall(package: str, c: Ctx = Depends(ctx)) -> dict[str, Any]:
@@ -259,6 +311,11 @@ async def app_enable(
 @router.post("/apps/{package}/clear")
 async def app_clear(package: str, c: Ctx = Depends(ctx)) -> dict[str, Any]:
     return await c.apps.clear_data(package)
+
+
+@router.post("/apps/{package}/force-stop")
+async def app_force_stop(package: str, c: Ctx = Depends(ctx)) -> dict[str, Any]:
+    return await c.apps.force_stop(package)
 
 
 # -- deploy ---------------------------------------------------------------
@@ -574,3 +631,44 @@ async def install_from_source(source_id: int, c: Ctx = Depends(ctx)) -> dict[str
 @router.get("/jobs")
 async def jobs(c: Ctx = Depends(ctx), limit: int = 50) -> dict[str, Any]:
     return {"jobs": await c.store.list_jobs(limit=min(limit, 200))}
+
+
+# -- snapshots ------------------------------------------------------------
+@router.get("/snapshots")
+async def list_snapshots(c: Ctx = Depends(ctx), limit: int = 50) -> dict[str, Any]:
+    items = await c.store.list_snapshots(limit=max(1, min(limit, 100)))
+    return {"snapshots": items, "count": len(items)}
+
+
+@router.post("/snapshots")
+async def create_snapshot(
+    body: SnapshotCreateIn | None = None, c: Ctx = Depends(ctx)
+) -> dict[str, Any]:
+    name = body.name if body else ""
+    return await c.snapshots.create(name)
+
+
+@router.get("/snapshots/{snapshot_id}")
+async def get_snapshot(snapshot_id: int, c: Ctx = Depends(ctx)) -> dict[str, Any]:
+    snap = await c.store.get_snapshot(snapshot_id)
+    if not snap:
+        raise HTTPException(404, f"snapshot {snapshot_id} not found")
+    return snap
+
+
+@router.get("/snapshots/{snapshot_id}/diff")
+async def diff_snapshot(snapshot_id: int, c: Ctx = Depends(ctx)) -> dict[str, Any]:
+    return await c.snapshots.diff(snapshot_id)
+
+
+@router.post("/snapshots/{snapshot_id}/restore")
+async def restore_snapshot(
+    snapshot_id: int, body: SnapshotRestoreIn, c: Ctx = Depends(ctx)
+) -> dict[str, Any]:
+    return await c.snapshots.restore(snapshot_id, body.sections)
+
+
+@router.delete("/snapshots/{snapshot_id}")
+async def delete_snapshot(snapshot_id: int, c: Ctx = Depends(ctx)) -> dict[str, Any]:
+    await c.store.delete_snapshot(snapshot_id)
+    return {"deleted": snapshot_id}

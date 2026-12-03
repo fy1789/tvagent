@@ -34,8 +34,10 @@ from .domains import (
     Observer,
     Pusher,
     Repairer,
+    SnapshotManager,
     Updater,
 )
+from .notify import Notifier
 from .store import Store
 from .domains.observe import read_apk_info
 
@@ -131,8 +133,9 @@ async def _run_next_job(ctx: Ctx) -> bool:
         result: dict[str, Any] = {}
         if not already_installed:
             result = await ctx.deployer.install(apk)
-        # Record the label now so the app wall shows a name instead of a package
-        # name until the next full sweep.
+        # Extract icon and record label so the app wall updates immediately.
+        icon_dest = ctx.settings.icons_dir / f"{info.package}.png"
+        await asyncio.to_thread(read_apk_info, apk, icon_out=icon_dest)
         await ctx.store.upsert_app(info.package, info.label, info.version)
     except Exception as exc:  # noqa: BLE001 - surfaced through /api/jobs
         if isinstance(exc, (DeviceOffline, AdbServerDown, AdbTimeout)) and job["attempts"] < 3:
@@ -160,6 +163,13 @@ async def _run_next_job(ctx: Ctx) -> bool:
         )
         return True
     await ctx.store.finish(job["id"], "done", warning=result.get("warning"))
+    if result.get("warning"):
+        await ctx.notifier.notify(
+            "verifier.disabled",
+            "严重告警：系统安装器未恢复",
+            f"安装任务 #{job['id']} 完成后安装器未恢复：{result['warning']}",
+            data={"job_id": job["id"], "warning": result["warning"]},
+        )
     if job["payload"].get("unique_upload"):
         try:
             apk.unlink(missing_ok=True)
@@ -255,6 +265,13 @@ async def _verifier_watch(ctx: Ctx) -> None:
             if disabled:
                 log.warning("stock installer left disabled on TV: %s", ", ".join(disabled))
                 await ctx.store.add_event("verifier.disabled", {"packages": disabled})
+                await ctx.notifier.notify(
+                    "verifier.disabled",
+                    "严重告警：检测到系统安装器处于禁用状态",
+                    f"以下安装器被禁用，请在系统页点击恢复：{', '.join(disabled)}",
+                    data={"packages": disabled},
+                    dedupe_key=f"verifier:{','.join(sorted(disabled))}",
+                )
     finally:
         ctx.probe.unsubscribe(queue)
 
@@ -276,9 +293,11 @@ async def lifespan(app: FastAPI):
 
     adb = AdbClient(settings)
     probe = Probe(settings, adb)
+    notifier = Notifier(settings)
     logcat = LogcatPump(settings, adb, probe)
     deployer = Deployer(settings, adb, probe)
-    updater = Updater(settings, adb, probe, store, deployer)
+    updater = Updater(settings, adb, probe, store, deployer, notifier)
+    snapshots = SnapshotManager(settings, adb, probe, store, deployer)
 
     ctx = Ctx(
         settings=settings,
@@ -291,8 +310,10 @@ async def lifespan(app: FastAPI):
         logcat=logcat,
         labels=Labels(settings, adb, probe, store),
         updater=updater,
-        repairer=Repairer(settings, adb, probe, deployer),
+        repairer=Repairer(settings, adb, probe, deployer, notifier),
         apps=AppManager(settings, adb, probe, store),
+        snapshots=snapshots,
+        notifier=notifier,
         store=store,
     )
     app.state.ctx = ctx
@@ -318,6 +339,7 @@ async def lifespan(app: FastAPI):
         await updater.stop()
         await logcat.stop()
         await probe.stop()
+        await notifier.close()
         await store.close()
 
 

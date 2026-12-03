@@ -334,23 +334,45 @@ main {
   line-height: 1.45;
 }
 
-.reshot {
+.screen-bar {
   position: absolute;
   top: 10px;
   right: 10px;
-  font-size: 11px;
-  /* Sits on top of the screenshot, so it stays dark-on-light regardless of the
-     page theme. */
-  color: #fff;
-  background: rgba(0, 0, 0, .6);
-  padding: 3px 8px;
-  border-radius: 6px;
-  opacity: 0;
-  transition: opacity .15s;
-  pointer-events: none;
+  display: none;
+  gap: 6px;
+  z-index: 5;
 }
 
-.screen.live:hover .reshot { opacity: 1; }
+.screen.live .screen-bar { display: flex; }
+
+.screen-pill {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, .25);
+  color: #fff;
+  background: rgba(0, 0, 0, .65);
+  padding: 4px 9px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.screen-pill.is-on {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tap-dot {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: rgba(93, 202, 165, .3);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 6;
+}
 
 /* ---------- remote pad ---------- */
 .pad { display: flex; flex-direction: column; gap: 9px; }
@@ -358,6 +380,47 @@ main {
 .row { display: grid; gap: 7px; }
 .row-2 { grid-template-columns: repeat(2, 1fr); }
 .row-3 { grid-template-columns: repeat(3, 1fr); }
+.row-4 { grid-template-columns: repeat(4, 1fr); }
+
+.vol-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+}
+
+.vol-lbl,
+.vol-val {
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 28px;
+}
+
+.vol-val { text-align: right; }
+
+.vol-row input[type="range"] {
+  flex: 1;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.touchpad {
+  margin-top: 8px;
+  height: 110px;
+  border-radius: 10px;
+  border: 1px dashed var(--line-strong);
+  background: var(--surface-3);
+  color: var(--muted);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+}
+
+.touchpad:active { border-color: var(--accent); color: var(--fg); }
 
 .dpad {
   width: 216px;
@@ -662,9 +725,26 @@ main {
   padding: 10px 12px;
   font-size: 13px;
   display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.app-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  flex: none;
+  object-fit: cover;
+  background: var(--surface-3);
+}
+
+.app-text {
+  display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1;
 }
 
 .app-title {

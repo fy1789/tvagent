@@ -173,6 +173,7 @@ function switchPane(pane) {
     refreshStatus();
     loadLogTail();
     loadPresets();
+    loadSnapshots();
     loadEventsHistory();
     loadSleep();
   }
@@ -195,6 +196,8 @@ function setOnline(next, reason) {
   });
   const standbyBtn = $("standbyBtn");
   if (standbyBtn) standbyBtn.disabled = !next;
+  const volSlider = $("volSlider");
+  if (volSlider) volSlider.disabled = !next;
 
   const shotBtn = $("shotBtn");
   if (shotBtn) shotBtn.disabled = !next || shotBusy;
@@ -239,6 +242,11 @@ async function refreshStatus() {
     if (data.package) bits.push(data.package);
     if (data.volume !== null && data.volume !== undefined) {
       bits.push(`音量 ${data.volume}${data.muted ? " (静音)" : ""}`);
+      const slider = $("volSlider");
+      if (slider && document.activeElement !== slider) {
+        slider.value = String(data.volume);
+        $("volVal").textContent = String(data.volume);
+      }
     }
     if (data.storage_used_pct !== null) bits.push(`存储 ${data.storage_used_pct}%`);
     $("metaText").textContent = bits.join(" · ") || "—";
@@ -334,7 +342,18 @@ function renderStatusDetail(data) {
   ]);
 }
 
-// ---------- screenshot ----------------------------------------------------
+// ---------- screenshot & touch tap ----------------------------------------
+let shotDeviceSize = { width: 1920, height: 1080 };
+let tapMode = false;
+let tapDotTimer = null;
+
+function syncTapModeBtn() {
+  const btn = $("tapModeBtn");
+  if (!btn) return;
+  btn.classList.toggle("is-on", tapMode);
+  btn.textContent = tapMode ? "触摸模式：开" : "点击重截";
+}
+
 async function grabShot() {
   if (shotBusy || !online) return;
   shotBusy = true;
@@ -355,6 +374,9 @@ async function grabShot() {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.detail || `HTTP ${res.status}`);
     }
+    const dw = Number(res.headers.get("X-Device-Width"));
+    const dh = Number(res.headers.get("X-Device-Height"));
+    if (dw > 0 && dh > 0) shotDeviceSize = { width: dw, height: dh };
     const blob = await res.blob();
     const previous = shotUrl;
     shotUrl = URL.createObjectURL(blob);
@@ -377,11 +399,65 @@ $("shotBtn").addEventListener("click", (event) => {
   grabShot();
 });
 
-$("screenCard").addEventListener("click", () => {
-  if ($("screenCard").classList.contains("live")) grabShot();
+$("reshotBtn").addEventListener("click", (event) => {
+  event.stopPropagation();
+  grabShot();
 });
 
-// ---------- remote keys ---------------------------------------------------
+$("tapModeBtn").addEventListener("click", (event) => {
+  event.stopPropagation();
+  tapMode = !tapMode;
+  syncTapModeBtn();
+  toast(tapMode ? "已切换为点击画面模拟触摸" : "已切换为点击画面重新截取");
+});
+syncTapModeBtn();
+
+$("screenCard").addEventListener("click", async (event) => {
+  if (!$("screenCard").classList.contains("live")) return;
+  if (!tapMode) {
+    grabShot();
+    return;
+  }
+  const img = $("shot");
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  // Compute actual rendered image box inside object-fit: contain.
+  const imgRatio = (img.naturalWidth || shotDeviceSize.width) / (img.naturalHeight || shotDeviceSize.height);
+  const boxRatio = rect.width / rect.height;
+  let drawW = rect.width;
+  let drawH = rect.height;
+  let offsetX = 0;
+  let offsetY = 0;
+  if (imgRatio > boxRatio) {
+    drawH = rect.width / imgRatio;
+    offsetY = (rect.height - drawH) / 2;
+  } else {
+    drawW = rect.height * imgRatio;
+    offsetX = (rect.width - drawW) / 2;
+  }
+  const relX = (event.clientX - rect.left - offsetX) / drawW;
+  const relY = (event.clientY - rect.top - offsetY) / drawH;
+  if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return;
+
+  const x = Math.round(relX * shotDeviceSize.width);
+  const y = Math.round(relY * shotDeviceSize.height);
+
+  const cardRect = $("screenCard").getBoundingClientRect();
+  const dot = $("tapDot");
+  dot.style.left = `${event.clientX - cardRect.left}px`;
+  dot.style.top = `${event.clientY - cardRect.top}px`;
+  dot.hidden = false;
+  clearTimeout(tapDotTimer);
+  tapDotTimer = setTimeout(() => (dot.hidden = true), 500);
+
+  try {
+    await api("/api/tap", { method: "POST", body: JSON.stringify({ x, y }) });
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+// ---------- remote keys, long-press repeat, volume, touchpad --------------
 async function sendKey(name) {
   if (name === "power") {
     const ok = window.confirm(
@@ -397,8 +473,84 @@ async function sendKey(name) {
 }
 
 document.querySelectorAll("[data-key]").forEach((btn) => {
-  btn.addEventListener("click", () => sendKey(btn.dataset.key));
+  const keyName = btn.dataset.key;
+  if (btn.dataset.repeat === "1") {
+    let holdTimer = null;
+    let repeatTimer = null;
+    let repeated = false;
+    const stopRepeat = () => {
+      clearTimeout(holdTimer);
+      clearInterval(repeatTimer);
+      holdTimer = null;
+      repeatTimer = null;
+    };
+    btn.addEventListener("pointerdown", () => {
+      if (btn.disabled) return;
+      repeated = false;
+      holdTimer = setTimeout(() => {
+        repeated = true;
+        sendKey(keyName);
+        repeatTimer = setInterval(() => sendKey(keyName), 180);
+      }, 400);
+    });
+    ["pointerup", "pointercancel", "pointerleave"].forEach((ev) =>
+      btn.addEventListener(ev, stopRepeat)
+    );
+    btn.addEventListener("click", () => {
+      if (repeated) {
+        repeated = false;
+        return;
+      }
+      sendKey(keyName);
+    });
+  } else {
+    btn.addEventListener("click", () => sendKey(keyName));
+  }
 });
+
+const volSlider = $("volSlider");
+volSlider.addEventListener("input", () => {
+  $("volVal").textContent = volSlider.value;
+});
+volSlider.addEventListener("change", async () => {
+  const level = Number(volSlider.value);
+  try {
+    await api("/api/volume", { method: "POST", body: JSON.stringify({ level, stream: 3 }) });
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+const touchpad = $("touchpad");
+if (touchpad) {
+  let sx = 0;
+  let sy = 0;
+  let active = false;
+  touchpad.addEventListener("pointerdown", (event) => {
+    if (!online) return;
+    active = true;
+    sx = event.clientX;
+    sy = event.clientY;
+    touchpad.setPointerCapture?.(event.pointerId);
+  });
+  touchpad.addEventListener("pointerup", (event) => {
+    if (!active) return;
+    active = false;
+    const dx = event.clientX - sx;
+    const dy = event.clientY - sy;
+    const threshold = 28;
+    if (Math.abs(dx) < threshold && Math.abs(dy) < threshold) {
+      sendKey("ok");
+    } else if (Math.abs(dx) > Math.abs(dy)) {
+      sendKey(dx > 0 ? "right" : "left");
+    } else {
+      sendKey(dy > 0 ? "down" : "up");
+    }
+  });
+  touchpad.addEventListener("pointercancel", () => {
+    active = false;
+  });
+}
 
 $("standbyBtn").addEventListener("click", async () => {
   const ok = window.confirm(
@@ -472,57 +624,115 @@ $("pushVideoForm").addEventListener("submit", async (event) => {
 
 // ---------- apps ----------------------------------------------------------
 let appRetries = 0;
+let cachedApps = [];
+const iconBlobCache = new Map();
+
+async function attachAppIcon(imgEl, pkg) {
+  if (iconBlobCache.has(pkg)) {
+    const cached = iconBlobCache.get(pkg);
+    if (cached) imgEl.src = cached;
+    else imgEl.remove();
+    return;
+  }
+  try {
+    const res = await fetch(`/api/apps/${encodeURIComponent(pkg)}/icon`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) {
+      iconBlobCache.set(pkg, null);
+      imgEl.remove();
+      return;
+    }
+    const url = URL.createObjectURL(await res.blob());
+    iconBlobCache.set(pkg, url);
+    imgEl.src = url;
+  } catch {
+    imgEl.remove();
+  }
+}
+
+function renderAppsList() {
+  const query = ($("appSearch")?.value || "").trim().toLowerCase();
+  const filtered = query
+    ? cachedApps.filter(
+        (item) =>
+          (item.label || "").toLowerCase().includes(query) ||
+          item.package.toLowerCase().includes(query)
+      )
+    : cachedApps;
+  $("appCount").textContent = cachedApps.length
+    ? query
+      ? `${filtered.length} / ${cachedApps.length} 个`
+      : `${cachedApps.length} 个`
+    : "";
+  const list = $("appList");
+  list.innerHTML = "";
+  if (!filtered.length) {
+    list.innerHTML = '<div class="empty">没有匹配的应用</div>';
+    return;
+  }
+  filtered.forEach(({ package: pkg, label, version, disabled, icon }) => {
+    const card = document.createElement("div");
+    card.className = `app-card${disabled ? " is-disabled" : ""}`;
+
+    const main = document.createElement("button");
+    main.className = "key app";
+    if (icon) {
+      const iconImg = document.createElement("img");
+      iconImg.className = "app-icon";
+      iconImg.alt = "";
+      iconImg.loading = "lazy";
+      main.appendChild(iconImg);
+      attachAppIcon(iconImg, pkg);
+    }
+    const textWrap = document.createElement("span");
+    textWrap.className = "app-text";
+    const title = document.createElement("span");
+    title.className = "app-title";
+    title.textContent = label || pkg;
+    textWrap.appendChild(title);
+    if (disabled || version) {
+      const sub = document.createElement("span");
+      sub.className = "app-sub";
+      const parts = [];
+      if (version) parts.push(`v${version}`);
+      if (disabled) parts.push("已停用");
+      sub.textContent = parts.join(" · ");
+      textWrap.appendChild(sub);
+    }
+    main.appendChild(textWrap);
+    main.title = disabled ? `${pkg}（已停用）` : pkg;
+    main.disabled = !!disabled;
+    main.addEventListener("click", async () => {
+      try {
+        await api("/api/launch", { method: "POST", body: JSON.stringify({ package: pkg }) });
+        toast(`启动 ${label || pkg}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    const more = document.createElement("button");
+    more.className = "app-more";
+    more.textContent = "⋯";
+    more.title = "更多操作";
+    more.setAttribute("aria-label", `对 ${label || pkg} 执行操作`);
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggleAppMenu(card, pkg, label, !!disabled);
+    });
+
+    card.append(main, more);
+    list.appendChild(card);
+  });
+}
 
 async function loadApps() {
   loadInstallJobs();
   try {
     const { apps, missing_labels: missing } = await api("/api/apps");
-    $("appCount").textContent = apps.length ? `${apps.length} 个` : "";
-    const list = $("appList");
-    list.innerHTML = "";
-    apps.forEach(({ package: pkg, label, version, disabled }) => {
-      const card = document.createElement("div");
-      card.className = `app-card${disabled ? " is-disabled" : ""}`;
-
-      const main = document.createElement("button");
-      main.className = "key app";
-      const title = document.createElement("span");
-      title.className = "app-title";
-      title.textContent = label || pkg;
-      main.appendChild(title);
-      if (disabled || version) {
-        const sub = document.createElement("span");
-        sub.className = "app-sub";
-        const parts = [];
-        if (version) parts.push(`v${version}`);
-        if (disabled) parts.push("已停用");
-        sub.textContent = parts.join(" · ");
-        main.appendChild(sub);
-      }
-      main.title = disabled ? `${pkg}（已停用）` : pkg;
-      main.disabled = !!disabled;
-      main.addEventListener("click", async () => {
-        try {
-          await api("/api/launch", { method: "POST", body: JSON.stringify({ package: pkg }) });
-          toast(`启动 ${label || pkg}`);
-        } catch (err) {
-          toast(err.message, true);
-        }
-      });
-
-      const more = document.createElement("button");
-      more.className = "app-more";
-      more.textContent = "⋯";
-      more.title = "更多操作";
-      more.setAttribute("aria-label", `对 ${label || pkg} 执行操作`);
-      more.addEventListener("click", (event) => {
-        event.stopPropagation();
-        toggleAppMenu(card, pkg, label, !!disabled);
-      });
-
-      card.append(main, more);
-      list.appendChild(card);
-    });
+    cachedApps = apps;
+    renderAppsList();
 
     if (missing > 0 && appRetries < 6) {
       appRetries += 1;
@@ -533,6 +743,8 @@ async function loadApps() {
     toast(err.message, true);
   }
 }
+
+$("appSearch")?.addEventListener("input", renderAppsList);
 
 function closeAppMenus() {
   document.querySelectorAll(".app-menu").forEach((menu) => menu.remove());
@@ -550,6 +762,7 @@ function toggleAppMenu(card, pkg, label, disabled = false) {
     ? ["启用", "enable?enabled=true", `重新启用 ${name}？`]
     : ["停用", "enable?enabled=false", `停用 ${name}？它不会出现在电视桌面上。`];
   [
+    ["强行停止", "force-stop", `强行停止 ${name}？`],
     toggleAction,
     ["清数据", "clear", `清除 ${name} 的全部数据？`],
     ["卸载", "uninstall", `从电视卸载 ${name}？`],
@@ -1353,7 +1566,171 @@ const EVENT_LABEL = {
   "job.done": "装包完成",
   "job.failed": "装包失败",
   "verifier.disabled": "安装器异常禁用",
+  "snapshot.created": "创建配置快照",
+  "snapshot.restored": "回滚配置快照",
 };
+
+// ---------- snapshots & selective rollback --------------------------------
+const SNAP_SECTIONS = [
+  ["home", "默认桌面"],
+  ["apps_disabled", "应用启停状态"],
+  ["settings", "关键系统设置"],
+  ["appops", "关键应用权限"],
+  ["sources", "更新订阅源"],
+];
+
+async function loadSnapshots() {
+  const list = $("snapList");
+  if (!list) return;
+  try {
+    const { snapshots } = await api("/api/snapshots");
+    if (!snapshots.length) {
+      list.innerHTML = '<div class="empty">暂无配置快照，点击上方「保存当前快照」。</div>';
+      return;
+    }
+    list.innerHTML = snapshots
+      .map((s) => {
+        const ts = new Date(s.created_at * 1000).toLocaleString();
+        const sum = s.summary || {};
+        return (
+          `<div class="src-row">` +
+          `<div class="src-main">` +
+          `<div class="src-name">#${s.id} ${escapeHtml(s.name)}</div>` +
+          `<div class="src-meta">${escapeHtml(ts)} · 桌面 ${escapeHtml(sum.home || "未知")} · 停用 ${sum.disabled_count ?? 0} · 订阅 ${sum.sources_count ?? 0}</div>` +
+          `</div>` +
+          `<div class="src-actions">` +
+          `<button class="key small" data-snap-act="diff" data-id="${s.id}">对比 / 回滚</button>` +
+          `<button class="key small" data-snap-act="export" data-id="${s.id}">导出</button>` +
+          `<button class="key small ghost" data-snap-act="delete" data-id="${s.id}">删除</button>` +
+          `</div>` +
+          `</div>`
+        );
+      })
+      .join("");
+    list.querySelectorAll("[data-snap-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = Number(btn.dataset.id);
+        const act = btn.dataset.snapAct;
+        if (act === "diff") diffSnapshot(id);
+        else if (act === "export") exportSnapshot(id);
+        else if (act === "delete") deleteSnapshot(id);
+      });
+    });
+  } catch (err) {
+    list.innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+$("snapCreateForm")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const btn = $("snapCreateBtn");
+  btn.disabled = true;
+  btn.textContent = "采集中…";
+  try {
+    const name = $("snapName").value.trim();
+    const res = await api("/api/snapshots", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+    $("snapName").value = "";
+    toast(`已保存快照 #${res.id}`);
+    await loadSnapshots();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "保存当前快照";
+  }
+});
+
+$("snapRefreshBtn")?.addEventListener("click", loadSnapshots);
+
+async function exportSnapshot(id) {
+  try {
+    const snap = await api(`/api/snapshots/${id}`);
+    const blob = new Blob([JSON.stringify(snap, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `tvagent-snapshot-${id}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function deleteSnapshot(id) {
+  if (!window.confirm(`删除快照 #${id}？`)) return;
+  try {
+    await api(`/api/snapshots/${id}`, { method: "DELETE" });
+    $("snapDiffOut").innerHTML = "";
+    toast("快照已删除");
+    await loadSnapshots();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function diffSnapshot(id) {
+  const box = $("snapDiffOut");
+  box.innerHTML = '<div class="note">正在对比当前设备配置…</div>';
+  try {
+    const res = await api(`/api/snapshots/${id}/diff`);
+    const diff = res.diff || {};
+    const rows = SNAP_SECTIONS.map(([key, label]) => {
+      const item = diff[key] || {};
+      const changed = Boolean(item.changed);
+      let detail = changed ? "有差异" : "一致";
+      if (key === "home" && changed) detail = `${item.current || "无"} → ${item.saved || "无"}`;
+      else if (key === "apps_disabled" && changed) {
+        detail = `需停用 ${(item.to_disable || []).length} / 需启用 ${(item.to_enable || []).length}`;
+      } else if (key === "settings" && changed) detail = `${(item.changes || []).length} 项设置不同`;
+      else if (key === "appops" && changed) detail = `${(item.changes || []).length} 项权限不同`;
+      else if (key === "sources" && changed) detail = `当前 ${item.current_count} → 快照 ${item.saved_count}`;
+      return (
+        `<div class="line">` +
+        `<label class="qopt"><input type="checkbox" name="sec" value="${key}"${changed ? " checked" : ""}> ${escapeHtml(label)}</label>` +
+        `<span class="note" style="margin-left:auto">${escapeHtml(detail)}</span>` +
+        `</div>`
+      );
+    }).join("");
+    box.innerHTML =
+      `<form id="snapRestoreForm">` +
+      `<div class="note" style="margin-bottom:6px">快照 #${res.id}（${escapeHtml(res.name)}）对比结果：勾选需要回滚的项</div>` +
+      rows +
+      `<div style="margin-top:8px;display:flex;gap:8px">` +
+      `<button class="key small primary" type="submit">执行选择性回滚</button>` +
+      `<button class="key small ghost" type="button" id="snapCloseDiff">收起</button>` +
+      `</div></form>`;
+    $("snapCloseDiff").addEventListener("click", () => (box.innerHTML = ""));
+    $("snapRestoreForm").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const sections = [...event.target.querySelectorAll('input[name="sec"]:checked')].map(
+        (el) => el.value
+      );
+      if (!sections.length) {
+        toast("请至少勾选一项要回滚的配置", true);
+        return;
+      }
+      if (!window.confirm(`确认将快照 #${res.id} 的 [${sections.join(", ")}] 回滚到设备？`)) return;
+      try {
+        const out = await api(`/api/snapshots/${id}/restore`, {
+          method: "POST",
+          body: JSON.stringify({ sections }),
+        });
+        toast(`快照 #${out.id} 回滚完成`);
+        diffSnapshot(id);
+        loadApps();
+        loadSources();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  } catch (err) {
+    box.innerHTML = `<div class="warn">${escapeHtml(err.message)}</div>`;
+  }
+}
 
 async function loadEventsHistory() {
   const list = $("eventsList");

@@ -14,6 +14,7 @@ import re
 import struct
 import subprocess
 import time
+import zipfile
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -68,7 +69,7 @@ def _section(text: str, name: str) -> str:
     return text[start + 1 : end if end >= 0 else len(text)].strip()
 
 
-def _to_jpeg(raw: bytes, width: int) -> bytes:
+def _to_jpeg(raw: bytes, width: int) -> tuple[bytes, int, int]:
     """Turn a raw screencap frame into a phone-friendly JPEG.
 
     The device renders at 1920x1080 and emits RGBA_8888 with a 12- or 16-byte
@@ -81,13 +82,21 @@ def _to_jpeg(raw: bytes, width: int) -> bytes:
         raise RuntimeError(f"unexpected screencap header size {offset}")
 
     image = Image.frombytes("RGBA", (w, h), raw[offset:])
-    if width and image.width > width:
-        height = max(1, round(image.height * width / image.width))
-        image = image.resize((width, height), Image.LANCZOS)
-    image = image.convert("RGB")
-    buffer = io.BytesIO()
-    image.save(buffer, "JPEG", quality=80, optimize=True)
-    return buffer.getvalue()
+    try:
+        if width and image.width > width:
+            height = max(1, round(image.height * width / image.width))
+            resized = image.resize((width, height), Image.LANCZOS)
+            image.close()
+            image = resized
+        rgb = image.convert("RGB")
+        try:
+            buffer = io.BytesIO()
+            rgb.save(buffer, "JPEG", quality=80, optimize=True)
+            return buffer.getvalue(), w, h
+        finally:
+            rgb.close()
+    finally:
+        image.close()
 
 
 class Observer:
@@ -99,6 +108,7 @@ class Observer:
         self._snapshot_task: tuple[int, asyncio.Task[dict[str, Any]]] | None = None
         self._shot: tuple[float, bytes] | None = None
         self._shot_lock = asyncio.Lock()
+        self.last_frame_size: tuple[int, int] | None = None
 
     # -- snapshot ----------------------------------------------------------
     async def snapshot(self) -> dict[str, Any]:
@@ -203,10 +213,14 @@ class Observer:
                 )
                 if not png.startswith(b"\x89PNG"):
                     raise RuntimeError("screencap did not return a PNG")
+                if len(png) >= 24:
+                    pw, ph = struct.unpack_from(">II", png, 16)
+                    self.last_frame_size = (pw, ph)
                 return png, "image/png"
 
         frame = await self._frame(0.0 if fresh else max_age, drop=fresh)
-        jpeg = await asyncio.to_thread(_to_jpeg, frame, width)
+        jpeg, orig_w, orig_h = await asyncio.to_thread(_to_jpeg, frame, width)
+        self.last_frame_size = (orig_w, orig_h)
         return jpeg, "image/jpeg"
 
     async def _frame(self, max_age: float, drop: bool = False) -> bytes:
@@ -250,9 +264,39 @@ class Observer:
 
 _AAPT_LABEL_RE = re.compile(r"^(application-label(?:-[A-Za-z0-9-]+)?):'(.*)'$")
 _AAPT_PACKAGE_RE = re.compile(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']*)'")
+_AAPT_ICON_RE = re.compile(r"^application-icon-(\d+):'([^']+)'$")
+_AAPT_APP_ICON_RE = re.compile(r"^application:.*icon='([^']+)'")
 # Prefer Chinese labels first: this firmware's stock apps ship zh-CN resources
 # and the default label is often English-only for apps that avoid it.
 _LABEL_PREFERENCE = ("application-label-zh-CN", "application-label-zh", "application-label")
+_BITMAP_EXTS = (".png", ".webp", ".jpg", ".jpeg")
+
+
+def _extract_icon(apk: Path, candidates: list[str], dest: Path) -> bool:
+    """Extract the best bitmap app icon from an APK and resize to <= 96x96 PNG."""
+    bitmap_paths = [p for p in candidates if p.lower().endswith(_BITMAP_EXTS)]
+    if not bitmap_paths:
+        return False
+    try:
+        with zipfile.ZipFile(apk, "r") as archive:
+            names = set(archive.namelist())
+            chosen = next((p for p in bitmap_paths if p in names), None)
+            if not chosen:
+                return False
+            raw = archive.read(chosen)
+        with Image.open(io.BytesIO(raw)) as img:
+            rgba = img.convert("RGBA")
+            try:
+                rgba.thumbnail((96, 96), Image.LANCZOS)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dest.with_suffix(".png.tmp")
+                rgba.save(tmp, "PNG", optimize=True)
+                tmp.replace(dest)
+                return True
+            finally:
+                rgba.close()
+    except Exception:  # noqa: BLE001 - icon extraction is best-effort
+        return False
 
 
 @dataclass(frozen=True)
@@ -263,7 +307,7 @@ class ApkInfo:
     label: str | None
 
 
-def read_apk_info(apk: Path) -> ApkInfo:
+def read_apk_info(apk: Path, *, icon_out: Path | None = None) -> ApkInfo:
     try:
         proc = subprocess.run(
             ["aapt", "dump", "badging", str(apk)],
@@ -276,6 +320,8 @@ def read_apk_info(apk: Path) -> ApkInfo:
     if proc.returncode:
         raise ValueError("aapt could not read the APK manifest")
     labels: dict[str, str] = {}
+    icons_by_density: list[tuple[int, str]] = []
+    fallback_icons: list[str] = []
     package_match = None
     for line in proc.stdout.decode("utf-8", "replace").splitlines():
         stripped = line.strip()
@@ -285,6 +331,14 @@ def read_apk_info(apk: Path) -> ApkInfo:
             continue
         if stripped.startswith("package:"):
             package_match = _AAPT_PACKAGE_RE.match(stripped)
+            continue
+        icon_match = _AAPT_ICON_RE.match(stripped)
+        if icon_match:
+            icons_by_density.append((int(icon_match.group(1)), icon_match.group(2)))
+            continue
+        app_icon = _AAPT_APP_ICON_RE.match(stripped)
+        if app_icon:
+            fallback_icons.append(app_icon.group(1))
 
     label = next((labels[key] for key in _LABEL_PREFERENCE if labels.get(key)), None)
     if label is None:
@@ -292,6 +346,11 @@ def read_apk_info(apk: Path) -> ApkInfo:
     if not package_match:
         raise ValueError("APK manifest is missing a package name or version code")
     package, code, version = package_match.groups()
+    if icon_out is not None:
+        # Prefer density close to 160-320dpi for crisp <=96px icons without decoding huge assets.
+        icons_by_density.sort(key=lambda item: abs(item[0] - 240))
+        candidates = [path for _, path in icons_by_density] + fallback_icons
+        _extract_icon(apk, candidates, icon_out)
     return ApkInfo(package, int(code), version or None, label)
 
 
@@ -365,7 +424,8 @@ class Labels:
         local = staging / f"{package}.apk"
         try:
             await self._adb.run(["pull", apk, str(local)], timeout=self._s.long_timeout)
-            info = await asyncio.to_thread(read_apk_info, local)
+            icon_dest = self._s.icons_dir / f"{package}.png"
+            info = await asyncio.to_thread(read_apk_info, local, icon_out=icon_dest)
             return info.label, info.version
         finally:
             local.unlink(missing_ok=True)

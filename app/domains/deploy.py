@@ -48,7 +48,38 @@ PRESETS: dict[str, list[str]] = {
     ],
 }
 
-_FAILURE_RE = re.compile(r"Failure \[([A-Z_]+)\]")
+_FAILURE_RE = re.compile(r"Failure \[([A-Z0-9_]+)\]")
+
+INSTALL_ERROR_HINTS: dict[str, str] = {
+    "INSTALL_FAILED_VERIFICATION_FAILURE": "TCL 安装器签名校验拦截：请检查系统安装器停用步骤或重新重试",
+    "INSTALL_FAILED_VERSION_DOWNGRADE": "版本号降级被拒：电视已安装更高版本，需先卸载旧版或换用更新包",
+    "INSTALL_FAILED_UPDATE_INCOMPATIBLE": "签名不一致：新 APK 签名与电视已有同名应用冲突，需先卸载原应用再安装",
+    "INSTALL_FAILED_NO_MATCHING_ABIS": "CPU 架构不兼容：APK 不包含电视支持的 ABI（请确认选择 arm64-v8a / armeabi-v7a / universal 包）",
+    "INSTALL_FAILED_INSUFFICIENT_STORAGE": "电视存储空间不足：请清理无用应用或缓存后重试",
+    "INSTALL_FAILED_OLDER_SDK": "系统版本过低：该 APK 要求更高的 Android 版本",
+    "INSTALL_FAILED_NEWER_SDK": "目标 SDK 过高/不兼容当前固件",
+    "INSTALL_PARSE_FAILED_NOT_APK": "文件不是合法的 APK 包，可能下载不完整或拿到错误页",
+    "INSTALL_PARSE_FAILED_NO_CERTIFICATES": "APK 未签名或签名损坏，请检查来源包",
+    "INSTALL_FAILED_INVALID_APK": "APK 文件损坏或清单无效，请重新下载后重试",
+    "INSTALL_FAILED_TEST_ONLY": "该 APK 标记为 testOnly 测试包，非调试模式无法直接安装",
+    "INSTALL_FAILED_ALREADY_EXISTS": "同名应用已存在且未能覆盖，请检查是否需要卸载后重装",
+    "INSTALL_FAILED_USER_RESTRICTED": "当前用户被限制安装应用，请检查电视端未知来源/安全设置",
+}
+
+
+def explain_install_error(text: str) -> str:
+    """Format an adb install failure with a concise Chinese explanation when known."""
+    match = _FAILURE_RE.search(text)
+    if match:
+        code = match.group(1)
+        hint = INSTALL_ERROR_HINTS.get(code)
+        if hint:
+            return f"{code}（{hint}）"
+        return code
+    for code, hint in INSTALL_ERROR_HINTS.items():
+        if code in text:
+            return f"{code}（{hint}）"
+    return text[:200]
 
 
 class Deployer:
@@ -173,10 +204,7 @@ class Deployer:
             ok = "Success" in text
             steps.append({"step": "install", "ok": ok, "output": text[-400:]})
             if not ok:
-                failure = _FAILURE_RE.search(text)
-                raise RuntimeError(
-                    f"install rejected: {failure.group(1) if failure else text[:200]}"
-                )
+                raise RuntimeError(f"install rejected: {explain_install_error(text)}")
         finally:
             try:
                 if verifier and not was_disabled:

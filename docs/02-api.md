@@ -62,6 +62,7 @@ Authorization: Bearer <token>
 - `width`：目标宽度，0 表示不缩放，上限 3840
 - `raw=1`：返回未处理的 PNG
 - `fresh=1`：**跳过缓存并清空缓存**，保证这张一定是本次请求时抓的
+- 响应头附带 `X-Device-Width` / `X-Device-Height`（原图分辨率），供前端触摸换算坐标
 
 **为什么默认不走 PNG**：`screencap -p` 要在设备端把 1920×1080 编码成 PNG，实测 2.7–2.9 秒；改成传 raw RGBA（8.3 MB）+ 服务端编码，全程约 1.1 秒。
 
@@ -81,13 +82,17 @@ Web UI 默认**不自动刷新**，点按钮才抓一次，并且总是带 `fres
 ```json
 {
   "apps": [
-    { "package": "app.orchard.tv", "label": "Aerial", "version": "1.2.3", "disabled": false },
-    { "package": "com.hunantv.market", "label": "芒果TV", "version": "5.0.1", "disabled": false }
+    { "package": "app.orchard.tv", "label": "Aerial", "version": "1.2.3", "disabled": false, "icon": true },
+    { "package": "com.hunantv.market", "label": "芒果TV", "version": "5.0.1", "disabled": false, "icon": true }
   ],
   "total": 19,
   "missing_labels": 0
 }
 ```
+
+### `GET /api/apps/{package}/icon`
+
+返回已缓存的 ≤ 96×96 PNG 图标（`image/png`），未缓存时返回 404。拉取 APK 解析标签时顺带提取，卸载同步清理。
 
 `label` 可能是 `null`——首次启动时后台正在逐个 pull APK 解析，此时客户端应回退显示包名，并在几秒后重新拉取。`missing_labels` 就是还有多少个没解析出来。
 
@@ -139,19 +144,22 @@ data: {"kind":"transfer.updated","ts":1762598402.3,"source_id":1,"delivery":{"st
 | 方法 | 路径 | 请求体 | 说明 |
 |---|---|---|---|
 | POST | `/api/key/{name}` | — | 见下表 |
-| POST | `/api/text` | `{"value":"abc"}` | 仅 ASCII，非 ASCII 直接 400 |
+| POST | `/api/tap` | `{"x": 960, "y": 540}` | 模拟触摸（0..7680, 0..4320） |
+| POST | `/api/volume` | `{"level": 15, "stream": 3}` | 一步设音量（0..100，默认媒体音量 stream 3） |
+| POST | `/api/text` | `{"value":"abc"}` | ASCII 走 `input text`；装有 `com.android.adbkeyboard` 时支持 UTF-8/中文广播 |
 | POST | `/api/launch` | `{"package":"app.orchard.tv"}` | 走 monkey LAUNCHER |
 | POST | `/api/screen` | `{"on":true}` | WAKEUP / SLEEP，不是 power 切换 |
 
-按键名：`home` `back` `up` `down` `left` `right` `ok` `enter` `vol_up` `vol_down` `mute` `play_pause` `menu` `power`。
+按键名：`home` `back` `up` `down` `left` `right` `ok` `enter` `vol_up` `vol_down` `mute` `play_pause` `menu` `power` `tv_input` `settings` `rewind` `fast_forward`。
 
 ## 应用管理
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/apps/{package}/uninstall` | `pm uninstall`，成功同时清掉 label 缓存 |
+| POST | `/api/apps/{package}/uninstall` | `pm uninstall`，成功同时清掉 label 与 icon 缓存 |
 | POST | `/api/apps/{package}/enable?enabled=false` | 缺省启用；`enabled=false` 是 `pm disable-user --user 0` |
 | POST | `/api/apps/{package}/clear` | `pm clear`，清掉应用数据 |
+| POST | `/api/apps/{package}/force-stop` | `am force-stop`，强行停止第三方应用 |
 
 三者都只接受 `pm list packages -3` 里存在的包——禁用系统包可能把桌面或设置一起弄没，且没有 adb 就救不回来，所以直接拒绝。
 
@@ -212,7 +220,7 @@ data: {"kind":"transfer.updated","ts":1762598402.3,"source_id":1,"delivery":{"st
 
 ### `GET /api/diagnose`
 
-逐层检查，随时可调。当连接正常时还会检查系统安装器（`VERIFIER_PACKAGES`）是否处于异常禁用状态。
+逐层检查，随时可调。当 `TVAGENT_ARCADIA_ADDR` 非空时同时探活宿主 Arcadia 端口；当连接正常时还会检查系统安装器（`VERIFIER_PACKAGES`）是否处于异常禁用状态。
 
 ```json
 {
@@ -421,6 +429,19 @@ data: {"kind":"transfer.updated","ts":1762598402.3,"source_id":1,"delivery":{"st
 | 多个 APK，判断不出来 | **报错并列出候选**，要求填 `asset_pattern` |
 
 最后一条是有意的。Aerial 的 release 里 `aerial-standard.apk` 和 `aerial-guard.apk` 只差 222 字节，靠大小猜不出来，装错变体比不更新更糟。
+
+## 配置快照与回滚
+
+在 `uid=2000` 权限内采集、对比、导出与选择性恢复电视配置（默认桌面、第三方应用启停清单、白名单系统设置、关键 appops 与更新订阅源）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/snapshots` | 列出已保存快照及摘要 |
+| POST | `/api/snapshots` | 采集并保存当前配置快照（可选 `{"name": "..."}`） |
+| GET | `/api/snapshots/{id}` | 获取单个快照完整 JSON（可用于导出备份） |
+| GET | `/api/snapshots/{id}/diff` | 对比快照与当前实时状态差异 |
+| POST | `/api/snapshots/{id}/restore` | 请求体 `{"sections": ["home","apps_disabled","settings","appops","sources"]}`，按项选择性回滚 |
+| DELETE | `/api/snapshots/{id}` | 删除快照 |
 
 ## 错误码
 
