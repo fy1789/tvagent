@@ -4,9 +4,10 @@
 
 ```powershell
 cd D:\code\android\TV\tvagent
-.\scripts\ship.ps1            # 打包 → scp → 解压 → build → up → 自检
-.\scripts\ship.ps1 -NoBuild   # 只同步，不重建
-.\scripts\ship.ps1 -Logs      # up 之后跟一段日志
+.\scripts\ship.ps1                # 打包（排除 __pycache__/*.pyc）→ scp → 解压 → build → up → 容器单测门禁 → 自检
+.\scripts\ship.ps1 -NoBuild       # 只同步，不重建
+.\scripts\ship.ps1 -SkipTests     # 跳过容器内单测门禁
+.\scripts\ship.ps1 -Logs          # up 之后跟一段日志
 .\scripts\ship.ps1 -RequireOnline # 要求电视在线并完成真机验证
 ```
 
@@ -29,7 +30,7 @@ ssh my-debian2 "bash /opt/tvagent/scripts/verify.sh"
 ssh my-debian2 "bash /opt/tvagent/scripts/verify.sh --require-online"
 ```
 
-自检依次检查服务存活、API 鉴权、ADB 服务和电视状态。启动时会等待首次设备探测。ADB 服务可用、电视端口关闭时，默认跳过应用列表和实时截图，返回 0。端口已开但 ADB 连接异常时返回失败。电视在线时会检查应用列表和新抓取的截图。自检失败时，`ship.ps1` 会报告非零退出码。需要真机在线验收时使用 `--require-online`。
+自检依次检查服务存活、首页 `/`、API 鉴权、ADB 服务、核心读接口（`/api/sources`、`/api/diagnose`、`/api/jobs`）和电视状态。启动时会等待首次设备探测。ADB 服务可用、电视端口关闭时，默认跳过应用列表和实时截图，返回 0。端口已开但 ADB 连接异常时返回失败。电视在线时会检查应用列表和新抓取的截图。自检失败时，`ship.ps1` 会报告非零退出码。需要真机在线验收时使用 `--require-online`。
 
 宿主需要 Bash、curl 和 Python 3。默认检查 `http://127.0.0.1:8666`，并从运行中的 `tvagent` 容器读取 API 令牌。使用其他地址或令牌时，可通过 `BASE` 和 `TVAGENT_API_TOKEN` 环境变量指定。
 
@@ -125,7 +126,7 @@ ssh my-debian2 "rm -f /opt/tvagent/data/logcat/*.log"
 
 ## 回滚
 
-镜像按版本打 tag（`tvagent:0.1.0`）。要回退：
+镜像按 `app/__init__.py` 的 `__version__` 打 tag（如 `tvagent:0.3.0`），`ship.ps1` 每次部署前自动备份为 `tvagent:rollback-<时间戳>` 并仅保留最近 3 个回滚镜像。要回退：
 
 ```bash
 ssh my-debian2 "cd /opt/tvagent && docker compose down && docker run -d --name tvagent --network host ... tvagent:0.0.9"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -11,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+from . import __version__
 
 from .adblink import (
     AdbClient,
@@ -343,7 +346,7 @@ async def lifespan(app: FastAPI):
         await store.close()
 
 
-app = FastAPI(title="tvagent", version=get_settings().version, lifespan=lifespan)
+app = FastAPI(title="tvagent", version=__version__, lifespan=lifespan)
 
 
 def _fail(status: int, message: str) -> JSONResponse:
@@ -392,6 +395,24 @@ app.include_router(router)
 async def healthz() -> dict[str, bool]:
     """Unauthenticated liveness probe for Docker healthcheck."""
     return {"ok": True}
+
+
+_ASSET_VERSION_RE = re.compile(r'((?:href|src)="/(?:style\.css|app\.js))\?v=[^"]*"')
+
+
+def _render_index_html() -> str:
+    raw = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    return _ASSET_VERSION_RE.sub(rf'\1?v={__version__}"', raw)
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/index.html", include_in_schema=False)
+async def index_page() -> HTMLResponse:
+    """Serve index.html with static asset cache-busting synced to __version__."""
+    return HTMLResponse(
+        content=_render_index_html(),
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")

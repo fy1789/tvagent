@@ -200,7 +200,7 @@ class Phase2Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_repair_rejects_concurrent_and_refreshes_probe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            settings = Settings(data_dir=Path(tmp))
+            settings = Settings(data_dir=Path(tmp), arcadia_addr="")
             probe = _MockProbe(True)
             adb = _MockAdb()
             repairer = Repairer(settings, adb, probe)

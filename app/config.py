@@ -11,6 +11,8 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from . import __version__
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -28,7 +30,7 @@ class Settings(BaseSettings):
     adb_server_port: int = 5037
 
     # --- service ----------------------------------------------------------
-    version: str = "0.2.0"
+    version: str = __version__
     listen_port: int = 8666
     data_dir: Path = Path("/data")
     api_token: str = ""

@@ -93,7 +93,7 @@ class Phase1Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_deploy_is_disabled_exact_match_and_restore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            settings = Settings(data_dir=Path(tmp))
+            settings = Settings(data_dir=Path(tmp), arcadia_addr="")
             adb = _FakeAdb(
                 {
                     "pm list packages -d": "package:com.android.packageinstaller.extra\n",

@@ -80,6 +80,7 @@ except (KeyError, TypeError, ValueError) as exc:
 
 printf '== endpoints (%s)\n' "$base"
 check healthz /healthz --retry 5 --retry-connrefused --retry-max-time 15 || exit 1
+check index / || exit 1
 for attempt in {1..10}; do
   check health /api/health "${auth[@]}" || exit 1
   health=$(read_health) || exit 1
@@ -96,6 +97,9 @@ if [ "$health" = adb_down ]; then
 fi
 printf '  ok   ADB server\n'
 
+check sources /api/sources "${auth[@]}" || exit 1
+check diagnose /api/diagnose "${auth[@]}" || exit 1
+check jobs /api/jobs "${auth[@]}" || exit 1
 check status /api/status "${auth[@]}" || exit 1
 online=$(read_online) || exit 1
 if [ "$online" = false ]; then
