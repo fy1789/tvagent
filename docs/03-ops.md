@@ -43,7 +43,7 @@ ssh my-debian2 "docker cp /opt/tvagent/tests tvagent:/tmp/tests && \
   docker exec -w /app -e PYTHONPATH=/app tvagent python -m unittest discover -s /tmp/tests"
 ```
 
-覆盖 `parse_version` / `has_update` / `same_version` / `pick_asset` / `_section` / 命令白名单 / 包名校验 / GitHub 链接归一化。这些是不依赖设备和网络的判断逻辑，回归成本最低。
+覆盖核心纯函数、SQLite 幂等迁移与裁剪、命令安全与 SSRF（含 302 重定向）、`Deployer` 异常恢复与错误码映射、`Updater` 坏包清理与异步状态机、`LogcatPump`、配置快照回滚、音量上限、Webhook 去重与 FastAPI 鉴权/异常映射。全部使用临时 SQLite 与 Mock `AdbClient`，不依赖真机与外网。
 
 ## 首次部署的前置条件
 

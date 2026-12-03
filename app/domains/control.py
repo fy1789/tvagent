@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import base64
+import re
 from typing import Any
 
 from ..adblink import AdbClient, Probe
 from ..adblink.safe import quote_arg, valid_package
 from ..config import Settings
+
+_STREAM_NAMES = {
+    1: "STREAM_SYSTEM",
+    2: "STREAM_RING",
+    3: "STREAM_MUSIC",
+    4: "STREAM_ALARM",
+    5: "STREAM_NOTIFICATION",
+}
+_AUDIO_MAX_RE = re.compile(r"Max:\s*(\d+)")
 
 KEYCODES = {
     "home": 3,
@@ -48,6 +58,31 @@ class Controller:
         self._adb = adb
         self._probe = probe
         self._adb_kb_cache: tuple[int, bool] | None = None
+        self._vol_max_cache: dict[tuple[int, int], int] = {}
+
+    async def max_volume(self, stream: int = 3) -> int:
+        """Read and cache the device's reported Max volume for a stream (fallback 100)."""
+        stream_name = _STREAM_NAMES.get(stream)
+        if not stream_name:
+            raise ValueError("unsupported audio stream")
+        epoch = getattr(self._probe, "connection_epoch", 0)
+        key = (epoch, stream)
+        if key in self._vol_max_cache:
+            return self._vol_max_cache[key]
+        try:
+            raw = await self._adb.shell(
+                f"dumpsys audio 2>/dev/null | grep -A10 '^- {stream_name}'",
+                timeout=15,
+            )
+            match = _AUDIO_MAX_RE.search(raw)
+            if match:
+                val = int(match.group(1))
+                if val > 0:
+                    self._vol_max_cache[key] = val
+                    return val
+        except Exception:  # noqa: BLE001 - fall back to safe default when dumpsys fails
+            pass
+        return 100
 
     async def has_adb_keyboard(self) -> bool:
         epoch = getattr(self._probe, "connection_epoch", 0)
@@ -79,14 +114,15 @@ class Controller:
 
     async def set_volume(self, level: int, stream: int = 3) -> dict[str, Any]:
         self._probe.require_online()
-        if not (0 <= level <= 100):
-            raise ValueError("volume level must be between 0 and 100")
-        if stream not in (1, 2, 3, 4, 5):
+        if stream not in _STREAM_NAMES:
             raise ValueError("unsupported audio stream")
+        upper = await self.max_volume(stream)
+        if not (0 <= level <= upper):
+            raise ValueError(f"volume level must be between 0 and {upper}")
         await self._adb.shell(
             f"cmd media_session volume --stream {int(stream)} --set {int(level)}"
         )
-        return {"volume": int(level), "stream": int(stream)}
+        return {"volume": int(level), "max": upper, "stream": int(stream)}
 
     async def text(self, value: str) -> dict[str, Any]:
         self._probe.require_online()

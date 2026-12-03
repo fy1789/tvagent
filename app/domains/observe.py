@@ -52,6 +52,7 @@ _FOCUS_RE = re.compile(r"mCurrentFocus=Window\{[^ ]+ [^ ]+ ([^/\s]+)/([^}\s]+)")
 # streamVolume is the device-facing value; `Current:` starts with a device id
 # and is not the level users see.
 _VOLUME_RE = re.compile(r"streamVolume:(\d+)")
+_VOLUME_MAX_RE = re.compile(r"Max:\s*(\d+)")
 _TEMP_RE = re.compile(r"mValue=([\d.]+)")
 _DISK_RE = re.compile(r"(\d+)%")
 _SNAPSHOT_MAX_AGE = 1.0
@@ -153,6 +154,7 @@ class Observer:
 
         audio = _section(raw, "AUDIO")
         volume_match = _VOLUME_RE.search(audio)
+        volume_max_match = _VOLUME_MAX_RE.search(audio)
 
         bright_raw = _section(raw, "BRIGHT").strip()
         disk_raw = _section(raw, "DISK")
@@ -171,6 +173,7 @@ class Observer:
             "activity": activity,
             "screen": "on" if "Awake" in _section(raw, "WAKE") else "off",
             "volume": int(volume_match.group(1)) if volume_match else None,
+            "volume_max": int(volume_max_match.group(1)) if volume_max_match else None,
             "muted": "Muted: true" in audio,
             "brightness": int(bright_raw) if bright_raw.isdigit() else None,
             "storage_used_pct": int(disk_match.group(1)) if disk_match else None,
@@ -305,6 +308,7 @@ class ApkInfo:
     version_code: int
     version: str | None
     label: str | None
+    icon_candidates: tuple[str, ...] = ()
 
 
 def read_apk_info(apk: Path, *, icon_out: Path | None = None) -> ApkInfo:
@@ -346,12 +350,12 @@ def read_apk_info(apk: Path, *, icon_out: Path | None = None) -> ApkInfo:
     if not package_match:
         raise ValueError("APK manifest is missing a package name or version code")
     package, code, version = package_match.groups()
+    # Prefer density close to 160-320dpi for crisp <=96px icons without decoding huge assets.
+    icons_by_density.sort(key=lambda item: abs(item[0] - 240))
+    candidates = tuple([path for _, path in icons_by_density] + fallback_icons)
     if icon_out is not None:
-        # Prefer density close to 160-320dpi for crisp <=96px icons without decoding huge assets.
-        icons_by_density.sort(key=lambda item: abs(item[0] - 240))
-        candidates = [path for _, path in icons_by_density] + fallback_icons
-        _extract_icon(apk, candidates, icon_out)
-    return ApkInfo(package, int(code), version or None, label)
+        _extract_icon(apk, list(candidates), icon_out)
+    return ApkInfo(package, int(code), version or None, label, candidates)
 
 
 class Labels:
@@ -479,15 +483,26 @@ class LogcatPump:
 
     async def _loop(self) -> None:
         queue = self._probe.subscribe()
+        online_event = asyncio.Event()
+
+        async def _watch_online() -> None:
+            # Drain probe events continuously so job/transfer chatter never fills
+            # the queue and drops a device.online transition.
+            while True:
+                event = await queue.get()
+                if event.get("kind") == "device.online":
+                    online_event.set()
+
+        watcher = asyncio.create_task(_watch_online(), name="logcat_online_wakeup")
         try:
             while True:
                 if not self._probe.state.online:
-                    try:
-                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
-                        if event.get("kind") != "device.online":
+                    online_event.clear()
+                    if not self._probe.state.online:
+                        try:
+                            await asyncio.wait_for(online_event.wait(), timeout=15.0)
+                        except asyncio.TimeoutError:
                             continue
-                    except asyncio.TimeoutError:
-                        continue
                     if not self._probe.state.online:
                         continue
                 try:
@@ -499,6 +514,8 @@ class LogcatPump:
                     self._close()
                     await asyncio.sleep(5)
         finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
             self._probe.unsubscribe(queue)
 
     def _path(self) -> Path:

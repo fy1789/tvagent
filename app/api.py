@@ -101,7 +101,7 @@ class TapIn(BaseModel):
 
 
 class VolumeIn(BaseModel):
-    level: int = Field(ge=0, le=100)
+    level: int = Field(ge=0, le=200)
     stream: int = 3
 
 
@@ -338,14 +338,17 @@ async def install(
     partial = dest.with_suffix(".part")
     max_bytes = max(1, c.settings.max_upload_mb) * 1024 * 1024
     size = 0
+    header_buf = bytearray()
     header_checked = False
     handle = await asyncio.to_thread(partial.open, "xb")
     try:
         while chunk := await file.read(1024 * 1024):
             if not header_checked:
-                header_checked = True
-                if not chunk.startswith(b"PK\x03\x04"):
-                    raise HTTPException(400, "file is not a valid APK/ZIP archive")
+                header_buf.extend(chunk[: 4 - len(header_buf)])
+                if len(header_buf) == 4:
+                    header_checked = True
+                    if bytes(header_buf) != b"PK\x03\x04":
+                        raise HTTPException(400, "file is not a valid APK/ZIP archive")
             size += len(chunk)
             if size > max_bytes:
                 raise HTTPException(
@@ -356,6 +359,8 @@ async def install(
         handle = None
         if size == 0:
             raise HTTPException(400, "empty upload")
+        if not header_checked:
+            raise HTTPException(400, "file is not a valid APK/ZIP archive")
         await asyncio.to_thread(partial.replace, dest)
     finally:
         if handle is not None:

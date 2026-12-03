@@ -247,6 +247,8 @@ class ControlAppsSnapshotAndNotifierTests(unittest.IsolatedAsyncioTestCase):
         async def handle_shell(cmd: str) -> str:
             if "com.android.adbkeyboard" in cmd:
                 return "package:com.android.adbkeyboard\n" if has_kb else ""
+            if "dumpsys audio" in cmd:
+                return "- STREAM_MUSIC:\n   Min: 0\n   Max: 30\n   streamVolume:12\n"
             return ""
 
         adb.shell_handler = handle_shell
@@ -258,10 +260,24 @@ class ControlAppsSnapshotAndNotifierTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await ctrl.tap(-1, 10)
 
-        await ctrl.set_volume(20)
+        vol_res = await ctrl.set_volume(20)
+        self.assertEqual(vol_res["max"], 30)
         self.assertIn("cmd media_session volume --stream 3 --set 20", adb.shell_calls)
         with self.assertRaises(ValueError):
-            await ctrl.set_volume(150)
+            await ctrl.set_volume(31)
+
+        # Verify Observer snapshot parses volume_max as well.
+        observer = Observer(Settings(), adb, probe)
+        with patch.object(
+            adb,
+            "shell",
+            AsyncMock(
+                return_value="@@AUDIO\n- STREAM_MUSIC:\n   Min: 0\n   Max: 25\n   streamVolume:8\n@@WAKE\nmWakefulness=Awake\n@@END\n"
+            ),
+        ):
+            snap = await observer.snapshot()
+        self.assertEqual(snap["volume"], 8)
+        self.assertEqual(snap["volume_max"], 25)
 
         # Without ADBKeyboard, CJK text is rejected.
         with self.assertRaises(ValueError):
@@ -370,30 +386,58 @@ class ControlAppsSnapshotAndNotifierTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("set-home-activity", joined_runs)
                 self.assertIn("pm disable-user --user 0 com.demo.tv", joined_runs)
                 self.assertIn("settings put system screen_brightness 180", joined_runs)
+
+                # Restoring a newly added source with enabled=False must preserve enabled=0.
+                disabled_snap = await store.add_snapshot(
+                    "disabled-source",
+                    {
+                        "sources": [
+                            {
+                                "package": "com.disabled.app",
+                                "kind": "github",
+                                "spec": "owner/repo",
+                                "enabled": False,
+                            }
+                        ]
+                    },
+                )
+                await snaps.restore(disabled_snap, ["sources"])
+                all_sources = await store.list_sources()
+                restored_src = next(s for s in all_sources if s["package"] == "com.disabled.app")
+                self.assertEqual(restored_src["enabled"], 0)
             finally:
                 await store.close()
 
-    async def test_notifier_dedupe_and_arcadia_probe(self) -> None:
+    async def test_notifier_retry_after_failure_and_diagnose_probe_race(self) -> None:
         settings = Settings(webhook_url="https://hooks.example.com/tv", arcadia_addr="127.0.0.1:5678")
         notifier = Notifier(settings)
         mock_http = AsyncMock()
-        mock_resp = AsyncMock()
-        mock_resp.raise_for_status = lambda: None
-        mock_http.post = AsyncMock(return_value=mock_resp)
+        mock_ok = AsyncMock()
+        mock_ok.raise_for_status = lambda: None
+        # First delivery fails transiently; second succeeds; third is deduplicated.
+        mock_http.post = AsyncMock(side_effect=[httpx.ConnectError("boom"), mock_ok, mock_ok])
         notifier._client = mock_http
 
-        first = await notifier.notify("update.available", "t", "m", dedupe_key="k1")
-        second = await notifier.notify("update.available", "t", "m", dedupe_key="k1")
-        self.assertTrue(first)
-        self.assertFalse(second)
-        self.assertEqual(mock_http.post.await_count, 1)
+        first = await notifier.notify("verifier.disabled", "t", "m", dedupe_key="k1")
+        second = await notifier.notify("verifier.disabled", "t", "m", dedupe_key="k1")
+        third = await notifier.notify("verifier.disabled", "t", "m", dedupe_key="k1")
+        self.assertFalse(first)
+        self.assertTrue(second)
+        self.assertFalse(third)
+        self.assertEqual(mock_http.post.await_count, 2)
 
+        # Even if background Probe still reports offline, diagnose() must check verifier cleanly.
         adb = _ScriptedAdb()
-        repairer = Repairer(settings, adb, _MockProbe(True))
+        offline_probe = _MockProbe(online=False)
+        deployer = Deployer(settings, adb, offline_probe)
+        repairer = Repairer(settings, adb, offline_probe, deployer)
         with patch.object(repairer, "_tcp_open", AsyncMock(side_effect=[True, False])):
             diag = await repairer.diagnose()
         arcadia = next(c for c in diag["checks"] if c["key"] == "arcadia")
+        verifier = next(c for c in diag["checks"] if c["key"] == "verifier")
         self.assertFalse(arcadia["ok"])
+        self.assertTrue(verifier["ok"])
+        self.assertEqual(verifier["detail"], "已启用")
 
 
 class ApiSurfaceAndAuthTests(unittest.IsolatedAsyncioTestCase):

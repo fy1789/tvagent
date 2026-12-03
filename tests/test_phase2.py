@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import httpx
+
 from app.adblink.client import AdbClient, LOCAL_READONLY_VERBS
 from app.adblink.errors import CommandForbidden
 from app.adblink.safe import validate_source_url
@@ -70,6 +72,8 @@ class Phase2Tests(unittest.IsolatedAsyncioTestCase):
             ["shell", "false || FOO=1 /sbin/reboot"],
             ["shell", "echo ok\nstop adbd"],
             ["shell", "echo $(setprop service.adb.tcp.port 5555)"],
+            ["shell", "echo $(echo $(reboot))"],
+            ["shell", "echo a && (reboot)"],
             ["shell", "pm list packages | settings put global adb_enabled 0"],
             ["exec-out", "echo x; rm -rf /"],
         ):
@@ -229,6 +233,133 @@ class Phase2Tests(unittest.IsolatedAsyncioTestCase):
                 res = await t1
                 self.assertTrue(res["fixed"])
                 self.assertEqual(probe.refreshed, 1)
+
+    async def test_redirect_ssrf_blocked_in_json_url_and_download(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(data_dir=Path(tmp), allow_private_sources=False)
+            settings.ensure_dirs()
+            store = Store(Path(tmp) / "state.db")
+            await store.open()
+            try:
+                seen: list[str] = []
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    seen.append(str(request.url))
+                    if request.url.host == "public.example":
+                        target = (
+                            "http://169.254.169.254/latest/meta-data"
+                            if "meta" in request.url.path
+                            else "http://127.0.0.1:5679/api/cron"
+                        )
+                        return httpx.Response(302, headers={"Location": target})
+                    return httpx.Response(200, json={"leaked": True})
+
+                probe = _MockProbe(True)
+                adb = _MockAdb()
+                updater = Updater(settings, adb, probe, store, Deployer(settings, adb, probe))
+                updater._http = httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler), follow_redirects=False
+                )
+
+                with self.assertRaises(ValueError):
+                    await updater._check_json({"spec": "http://public.example/manifest.json"})
+                with self.assertRaises(ValueError):
+                    await updater._check_url({"spec": "http://public.example/meta.apk", "version_regex": ""})
+                with self.assertRaises(ValueError):
+                    await updater._download(
+                        {
+                            "id": 9,
+                            "package": "com.example.tv",
+                            "kind": "url",
+                            "latest_url": "http://public.example/app.apk",
+                            "latest_version": "1.0",
+                        }
+                    )
+
+                # None of the blocked redirect targets must ever receive a request.
+                self.assertTrue(all("127.0.0.1" not in u and "169.254." not in u for u in seen))
+                await updater.stop()
+            finally:
+                await store.close()
+
+    async def test_background_deliver_skips_already_done_transfer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(data_dir=Path(tmp))
+            settings.ensure_dirs()
+            store = Store(Path(tmp) / "state.db")
+            await store.open()
+            try:
+                probe = _MockProbe(True)
+                adb = _MockAdb()
+                updater = Updater(settings, adb, probe, store, Deployer(settings, adb, probe))
+                sid = await store.add_source("com.example.tv", "url", "https://example.com/a.apk")
+                await store.record_check(sid, "1.2.0", "https://example.com/a.apk", "a.apk", None)
+                await store.start_transfer(sid, "1.2.0", "https://example.com/a.apk", requested=True)
+                await store.complete_transfer(sid, "1.2.0")
+
+                dl_mock = AsyncMock()
+                apply_mock = AsyncMock()
+                with (
+                    patch.object(updater, "_download", dl_mock),
+                    patch.object(updater, "_apply", apply_mock),
+                ):
+                    await updater._background_deliver(sid, install_if_online=True)
+
+                dl_mock.assert_not_awaited()
+                apply_mock.assert_not_awaited()
+                await updater.stop()
+            finally:
+                await store.close()
+
+    async def test_logcat_loop_drains_probe_events_without_dropping_online(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(data_dir=Path(tmp))
+            settings.ensure_dirs()
+            from app.adblink.probe import Probe
+
+            adb = _MockAdb()
+            probe = Probe(settings, adb)
+            probe.state.online = True
+
+            first_stream_started = asyncio.Event()
+            release_first_stream = asyncio.Event()
+            second_stream_started = asyncio.Event()
+            stream_count = 0
+
+            async def fake_stream(_args):
+                nonlocal stream_count
+                stream_count += 1
+                if stream_count == 1:
+                    first_stream_started.set()
+                    await release_first_stream.wait()
+                    return
+                second_stream_started.set()
+                yield b"boot log line\n"
+                await asyncio.sleep(60)
+
+            adb.stream = fake_stream
+            pump = LogcatPump(settings, adb, probe)
+            task = asyncio.create_task(pump._loop())
+            try:
+                await asyncio.wait_for(first_stream_started.wait(), timeout=2.0)
+                # Flood > 40 unrelated events while logcat is streaming (queue maxsize=32).
+                for i in range(45):
+                    probe.publish({"kind": "job.updated", "job_id": i})
+                await asyncio.sleep(0.05)
+
+                # Simulate offline -> stream EOF -> immediate online transition.
+                probe.state.online = False
+                release_first_stream.set()
+                await asyncio.sleep(0.05)
+                probe.state.online = True
+                probe.publish({"kind": "device.online"})
+                # Must wake immediately via online_event rather than waiting 15s fallback.
+                await asyncio.wait_for(second_stream_started.wait(), timeout=1.5)
+                self.assertEqual(stream_count, 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                pump._close()
 
 
 if __name__ == "__main__":

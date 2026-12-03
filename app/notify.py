@@ -54,14 +54,8 @@ class Notifier:
         url = self._s.webhook_url.strip()
         if not url:
             return False
-        if dedupe_key:
-            if dedupe_key in self._sent_keys:
-                return False
-            self._sent_keys.add(dedupe_key)
-            if len(self._sent_keys) > 256:
-                # Keep memory bounded inside the 256m container budget.
-                self._sent_keys.clear()
-                self._sent_keys.add(dedupe_key)
+        if dedupe_key and dedupe_key in self._sent_keys:
+            return False
 
         payload = {
             "source": "tvagent",
@@ -74,6 +68,13 @@ class Notifier:
         try:
             resp = await self._http().post(url, json=payload)
             resp.raise_for_status()
+            if dedupe_key:
+                # Record dedupe key only after successful delivery so transient
+                # network failures remain retryable.
+                self._sent_keys.add(dedupe_key)
+                if len(self._sent_keys) > 256:
+                    self._sent_keys.clear()
+                    self._sent_keys.add(dedupe_key)
             return True
         except Exception as exc:  # noqa: BLE001 - notification must never crash caller
             log.warning("webhook delivery for %s failed: %s", event, exc)

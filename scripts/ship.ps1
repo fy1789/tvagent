@@ -62,7 +62,7 @@ try {
 
     Write-Host "[6/6] running unit tests and self-check" -ForegroundColor Cyan
     if (-not $SkipTests) {
-        ssh $HostAlias "set -e; docker cp $RemoteDir/tests tvagent:/tmp/tests; docker exec -w /app -e PYTHONPATH=/app tvagent python -m unittest discover -s /tmp/tests -v; docker exec tvagent rm -rf /tmp/tests"
+        ssh $HostAlias "set -e; trap 'docker exec -u 0 tvagent rm -rf /tmp/tests >/dev/null 2>&1 || true' EXIT; docker exec -u 0 tvagent rm -rf /tmp/tests; docker cp $RemoteDir/tests tvagent:/tmp/tests; docker exec -w /app -e PYTHONPATH=/app tvagent python -m unittest discover -s /tmp/tests -v"
         if ($LASTEXITCODE -ne 0) { throw "in-container unit tests failed (exit $LASTEXITCODE)" }
     }
 

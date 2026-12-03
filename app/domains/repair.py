@@ -152,7 +152,9 @@ class Repairer:
         verifier_disabled: list[str] = []
         if healthy and self._deployer is not None:
             try:
-                verifier_disabled = await self._deployer.disabled_verifiers()
+                # Diagnose already verified all three transport layers directly; do not
+                # race against the 5-second background probe window here.
+                verifier_disabled = await self._deployer.disabled_verifiers(require_probe=False)
                 checks.append(
                     {
                         "key": "verifier",

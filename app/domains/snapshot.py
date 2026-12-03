@@ -405,7 +405,7 @@ class SnapshotManager:
                     )
                     step_res.append({"package": pkg, "action": "updated", "ok": True})
                 else:
-                    await self._store.add_source(
+                    sid = await self._store.add_source(
                         package=pkg,
                         kind=kind,
                         spec=spec,
@@ -414,6 +414,8 @@ class SnapshotManager:
                         include_prerelease=bool(item.get("include_prerelease")),
                         auto_install=bool(item.get("auto_install")),
                     )
+                    if not bool(item.get("enabled", True)):
+                        await self._store.update_source(sid, {"enabled": 0})
                     step_res.append({"package": pkg, "action": "added", "ok": True})
             results["sources"] = step_res
 

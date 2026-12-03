@@ -11,10 +11,11 @@ Two guards enforce that:
 1. a verb allowlist, checked before a process is spawned
 2. a shell-prefix denylist for the cases where the verb is ``shell``
 
-All commands are serialised through a single lock. Concurrent adb invocations
-interleave their output, and a ``pm install`` racing an ``input keyevent`` can
-leave the device in a half-applied state. Serialising costs a few milliseconds
-and removes a whole class of bugs.
+Device-facing commands are serialised through a single lock (pure local
+read-only adb server queries such as ``get-state``, ``devices``, and ``version``
+bypass the device lock so slow installs never stall presence checks). Concurrent
+device invocations would interleave output, and a ``pm install`` racing an
+``input keyevent`` can leave the device in a half-applied state.
 """
 
 from __future__ import annotations
@@ -84,7 +85,7 @@ DENIED_SHELL_PREFIXES = (
     "rm -rf /",
 )
 
-_SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\r\n`])")
+_SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\r\n`()])")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 
@@ -106,12 +107,7 @@ def _normalize_shell_segment(segment: str) -> str:
 
 
 def _iter_shell_segments(command: str) -> list[str]:
-    segments: list[str] = []
-    # Also inspect command substitutions like $(reboot).
-    for match in re.finditer(r"\$\(([^)]*)\)", command):
-        segments.extend(_SHELL_SPLIT_RE.split(match.group(1)))
-    segments.extend(_SHELL_SPLIT_RE.split(command))
-    return segments
+    return _SHELL_SPLIT_RE.split(command)
 
 
 class AdbClient:

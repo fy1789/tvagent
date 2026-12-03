@@ -139,11 +139,12 @@ class Deployer:
         }
         return pkg in disabled
 
-    async def disabled_verifiers(self) -> list[str]:
+    async def disabled_verifiers(self, *, require_probe: bool = True) -> list[str]:
         """Return installed VERIFIER_PACKAGES currently disabled on the TV."""
         if self._installing:
             return []
-        self._probe.require_online()
+        if require_probe:
+            self._probe.require_online()
         raw = await self._adb.shell("pm list packages -d", timeout=20)
         disabled = {
             line.removeprefix("package:").strip()

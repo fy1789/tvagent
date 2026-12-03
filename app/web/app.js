@@ -241,11 +241,15 @@ async function refreshStatus() {
     const bits = [];
     if (data.package) bits.push(data.package);
     if (data.volume !== null && data.volume !== undefined) {
-      bits.push(`音量 ${data.volume}${data.muted ? " (静音)" : ""}`);
+      const maxSuffix = data.volume_max ? `/${data.volume_max}` : "";
+      bits.push(`音量 ${data.volume}${maxSuffix}${data.muted ? " (静音)" : ""}`);
       const slider = $("volSlider");
-      if (slider && document.activeElement !== slider) {
-        slider.value = String(data.volume);
-        $("volVal").textContent = String(data.volume);
+      if (slider) {
+        if (data.volume_max > 0) slider.max = String(data.volume_max);
+        if (document.activeElement !== slider) {
+          slider.value = String(data.volume);
+          $("volVal").textContent = `${data.volume}${maxSuffix}`;
+        }
       }
     }
     if (data.storage_used_pct !== null) bits.push(`存储 ${data.storage_used_pct}%`);
@@ -286,6 +290,7 @@ function syncStatusVisibility() {
     statusEvents = null;
     clearTimeout(jobsTimer);
     clearTimeout(sourcesTimer);
+    clearTimeout(logTimer);
     return;
   }
   if (!statusEvents && window.EventSource) {
@@ -300,12 +305,18 @@ function syncStatusVisibility() {
         if (activeTrackJob && evt.job_id === activeTrackJob.jobId) {
           activeTrackJob.trigger();
         }
-        if (evt.status === "done" && activePane === "apps") loadApps();
+        if (evt.status === "done") {
+          clearIconCache();
+          if (activePane === "apps") loadApps();
+        }
         return;
       }
       if (kind === "transfer.updated") {
         if (activePane === "updates") loadSources();
-        if (evt.delivery?.state === "done" && activePane === "apps") loadApps();
+        if (evt.delivery?.state === "done") {
+          clearIconCache();
+          if (activePane === "apps") loadApps();
+        }
         return;
       }
       if (!state) return;
@@ -333,7 +344,12 @@ function renderStatusDetail(data) {
     ["前台应用", data.package],
     ["Activity", data.activity],
     ["屏幕", data.screen === "on" ? "亮" : "灭"],
-    ["音量", data.volume === null ? null : `${data.volume}${data.muted ? " (静音)" : ""}`],
+    [
+      "音量",
+      data.volume === null
+        ? null
+        : `${data.volume}${data.volume_max ? ` / ${data.volume_max}` : ""}${data.muted ? " (静音)" : ""}`,
+    ],
     ["亮度", data.brightness === null ? null : String(data.brightness)],
     ["存储", data.storage_used_pct === null ? null : `${data.storage_used_pct}%`],
     ["CPU 温度", data.cpu_temp_c === null ? null : `${data.cpu_temp_c} °C`],
@@ -510,7 +526,8 @@ document.querySelectorAll("[data-key]").forEach((btn) => {
 
 const volSlider = $("volSlider");
 volSlider.addEventListener("input", () => {
-  $("volVal").textContent = volSlider.value;
+  const maxSuffix = volSlider.max ? `/${volSlider.max}` : "";
+  $("volVal").textContent = `${volSlider.value}${maxSuffix}`;
 });
 volSlider.addEventListener("change", async () => {
   const level = Number(volSlider.value);
@@ -626,6 +643,19 @@ $("pushVideoForm").addEventListener("submit", async (event) => {
 let appRetries = 0;
 let cachedApps = [];
 const iconBlobCache = new Map();
+
+function clearIconCache(pkg = null) {
+  if (pkg) {
+    const existing = iconBlobCache.get(pkg);
+    if (existing) URL.revokeObjectURL(existing);
+    iconBlobCache.delete(pkg);
+    return;
+  }
+  for (const url of iconBlobCache.values()) {
+    if (url) URL.revokeObjectURL(url);
+  }
+  iconBlobCache.clear();
+}
 
 async function attachAppIcon(imgEl, pkg) {
   if (iconBlobCache.has(pkg)) {
@@ -787,6 +817,7 @@ async function runAppAction(pkg, action, label) {
       method: "POST",
     });
     if (!result.ok) throw new Error(result.output || "设备没有确认操作结果");
+    if (action === "uninstall") clearIconCache(pkg);
     toast(`${label} 成功`);
     loadApps();
   } catch (err) {
@@ -803,6 +834,7 @@ $("refreshAppsBtn").addEventListener("click", async (event) => {
   toast("正在拉取 APK 解析应用信息，约需 20–40 秒…");
   try {
     const res = await api("/api/apps/refresh?force=1", { method: "POST" });
+    clearIconCache();
     if (res.skipped) toast(res.skipped);
     else toast(`刷新完成：解析 ${res.resolved ?? 0}/${res.total ?? 0}`);
     await loadApps();
@@ -1204,7 +1236,7 @@ async function loadPkgOptions() {
   }
 }
 
-async function loadSources() {
+async function loadSources({ forceRender = false } = {}) {
   if (sourcesLoading) return;
   sourcesLoading = true;
   try {
@@ -1213,13 +1245,19 @@ async function loadSources() {
     subscribedPackages = new Set(sources.map((item) => item.package));
     renderRateBanner(rateLimit);
     if (!sources.length) {
+      editingSourceId = null;
       $("sourceList").innerHTML =
         '<div class="empty">还没有订阅源，展开下面的「添加订阅源」。</div>';
       return;
     }
-    renderSourceList();
+    // Keep the user's open edit form intact during background SSE/timer refreshes.
+    if (editingSourceId === null || forceRender) {
+      renderSourceList();
+    }
   } catch (err) {
-    $("sourceList").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+    if (editingSourceId === null || forceRender) {
+      $("sourceList").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+    }
   } finally {
     sourcesLoading = false;
     scheduleSourcesFallback();
@@ -1257,20 +1295,20 @@ function renderSourceList() {
         auto_install: form.elements.auto_install.checked,
         enabled: form.elements.enabled.checked,
       };
-      const ok = await patchSource(id, body);
-      if (ok) editingSourceId = null;
+      await patchSource(id, body, { closeEdit: true });
     });
   });
 }
 
-async function patchSource(id, fields) {
+async function patchSource(id, fields, { closeEdit = false } = {}) {
   try {
     await api(`/api/sources/${id}`, {
       method: "PATCH",
       body: JSON.stringify(fields),
     });
+    if (closeEdit) editingSourceId = null;
     toast("订阅源已更新");
-    await loadSources();
+    await loadSources({ forceRender: true });
     return true;
   } catch (err) {
     toast(err.message, true);

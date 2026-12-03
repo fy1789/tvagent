@@ -39,6 +39,7 @@ Authorization: Bearer <token>
   "activity": "com.hgtv.star/com.hgtv.star.tv.MainActivity",
   "screen": "on",
   "volume": 6,
+  "volume_max": 100,
   "muted": false,
   "brightness": 255,
   "storage_used_pct": 12,
@@ -49,7 +50,7 @@ Authorization: Bearer <token>
 }
 ```
 
-可能为 `null` 的字段：`volume`、`brightness`、`storage_used_pct`、`cpu_temp_c`、`tv_inputs`。取不到就是 `null`，不要当 0 处理。
+可能为 `null` 的字段：`volume`、`volume_max`、`brightness`、`storage_used_pct`、`cpu_temp_c`、`tv_inputs`。取不到就是 `null`，不要当 0 处理。
 
 `volume` 取的是 `streamVolume`，不是 `Current:` 后面那个数字——后者开头是设备 id，不是用户看到的音量。
 
@@ -145,7 +146,7 @@ data: {"kind":"transfer.updated","ts":1762598402.3,"source_id":1,"delivery":{"st
 |---|---|---|---|
 | POST | `/api/key/{name}` | — | 见下表 |
 | POST | `/api/tap` | `{"x": 960, "y": 540}` | 模拟触摸（0..7680, 0..4320） |
-| POST | `/api/volume` | `{"level": 15, "stream": 3}` | 一步设音量（0..100，默认媒体音量 stream 3） |
+| POST | `/api/volume` | `{"level": 15, "stream": 3}` | 一步设音量（按设备 `dumpsys audio` 的 `Max` 上限动态校验，取不到回退 100，默认媒体音量 stream 3） |
 | POST | `/api/text` | `{"value":"abc"}` | ASCII 走 `input text`；装有 `com.android.adbkeyboard` 时支持 UTF-8/中文广播 |
 | POST | `/api/launch` | `{"package":"app.orchard.tv"}` | 走 monkey LAUNCHER |
 | POST | `/api/screen` | `{"on":true}` | WAKEUP / SLEEP，不是 power 切换 |
@@ -161,7 +162,7 @@ data: {"kind":"transfer.updated","ts":1762598402.3,"source_id":1,"delivery":{"st
 | POST | `/api/apps/{package}/clear` | `pm clear`，清掉应用数据 |
 | POST | `/api/apps/{package}/force-stop` | `am force-stop`，强行停止第三方应用 |
 
-三者都只接受 `pm list packages -3` 里存在的包——禁用系统包可能把桌面或设置一起弄没，且没有 adb 就救不回来，所以直接拒绝。
+四者都只接受 `pm list packages -3` 里存在的包——操作或禁用系统包可能把桌面或设置一起弄没，且没有 adb 就救不回来，所以直接拒绝。
 
 返回 `{"package": "...", "ok": true, "output": "Success"}`；`ok` 为 false 时 `output` 是设备原话。
 
@@ -210,7 +211,7 @@ data: {"kind":"transfer.updated","ts":1762598402.3,"source_id":1,"delivery":{"st
 
 离线队列历史，状态 `pending` / `running` / `done` / `failed`。`error` 是失败原因，`warning` 是「装成功但安装器未恢复」。
 
-网页应用页显示最近 50 条排队安装记录，包括任务编号、更新时间和失败原因。在前台打开应用页时，记录每 5 秒刷新一次。
+网页应用页显示最近 50 条排队安装记录，包括任务编号、更新时间和失败原因。记录由 SSE `job.updated` 实时驱动，保留 30 秒低频兜底刷新。
 
 每次上传单独保存，即使文件同名也对应不同任务。队列安装与上传直装走同一条路径：临时停用 TCL 安装器再执行 `adb install -r -g`，装完恢复。裸 `adb install` 会被 TCL 拒绝（`INSTALL_FAILED_VERIFICATION_FAILURE`）。
 服务重启后会重新领取中断任务，并先核对包名和 versionCode。相同版本标记完成，
@@ -449,6 +450,8 @@ data: {"kind":"transfer.updated","ts":1762598402.3,"source_id":1,"delivery":{"st
 |---|---|---|
 | 400 | 参数不合法，或命令被白名单拒绝 | `ValueError` / `CommandForbidden` |
 | 401 | token 不匹配 | `require_token` |
+| 404 | 订阅源、快照或图标缓存不存在 | `HTTPException(404)` |
+| 413 | 上传的 APK 超过 `TVAGENT_MAX_UPLOAD_MB` 上限 | `POST /api/install` |
 | 501 | 该功能需要额外组件（展示端 APK） | `NotImplementedError` |
 | 502 | adb 命令执行失败 | `AdbError` |
 | 503 | 电视离线 / 宿主 adb server 不可用 | `DeviceOffline` / `AdbServerDown` |

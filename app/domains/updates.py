@@ -11,6 +11,7 @@ out and compare them pairwise, which gets every case on this TV right.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import json
 import logging
@@ -20,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from shlex import quote
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -195,12 +196,111 @@ class Updater:
         if self._http is None:
             kwargs: dict[str, Any] = {
                 "timeout": httpx.Timeout(connect=20.0, read=60.0, write=60.0, pool=20.0),
-                "follow_redirects": True,
+                # Redirects are handled hop-by-hop in _request_safe/_stream_safe so
+                # every redirect Location is re-validated against SSRF rules.
+                "follow_redirects": False,
             }
             if self._s.http_proxy.strip():
                 kwargs["proxy"] = self._s.http_proxy.strip()
             self._http = httpx.AsyncClient(**kwargs)
         return self._http
+
+    @staticmethod
+    def _strip_auth_on_cross_origin(
+        headers: dict[str, str], prev_url: str, next_url: str
+    ) -> dict[str, str]:
+        if not headers:
+            return {}
+        p1, p2 = urlparse(prev_url), urlparse(next_url)
+        if (p1.scheme, p1.hostname, p1.port) == (p2.scheme, p2.hostname, p2.port):
+            return dict(headers)
+        return {k: v for k, v in headers.items() if k.lower() != "authorization"}
+
+    async def _request_safe(
+        self,
+        method: str,
+        url: str,
+        *,
+        validate_ssrf: bool,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+        timeout: float = 20.0,
+        max_redirects: int = 5,
+    ) -> httpx.Response:
+        client = self._client()
+        current_url = url
+        current_method = method
+        current_headers = dict(headers or {})
+        current_params = params
+
+        for _ in range(max_redirects + 1):
+            if validate_ssrf:
+                current_url = validate_source_url(
+                    current_url,
+                    allow_private=self._s.allow_private_sources,
+                    resolve_dns=True,
+                )
+            response = await client.request(
+                current_method,
+                current_url,
+                headers=current_headers,
+                params=current_params,
+                timeout=timeout,
+            )
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    return response
+                next_url = urljoin(current_url, location)
+                await response.aclose()
+                current_headers = self._strip_auth_on_cross_origin(
+                    current_headers, current_url, next_url
+                )
+                if response.status_code == 303 and current_method not in ("GET", "HEAD"):
+                    current_method = "GET"
+                current_url = next_url
+                current_params = None
+                continue
+            return response
+        raise ValueError(f"too many redirects (>{max_redirects})")
+
+    @asynccontextmanager
+    async def _stream_safe(
+        self,
+        method: str,
+        url: str,
+        *,
+        validate_ssrf: bool,
+        headers: dict[str, str] | None = None,
+        timeout: float = 600.0,
+        max_redirects: int = 5,
+    ):
+        client = self._client()
+        current_url = url
+        current_headers = dict(headers or {})
+
+        for _ in range(max_redirects + 1):
+            if validate_ssrf:
+                current_url = validate_source_url(
+                    current_url,
+                    allow_private=self._s.allow_private_sources,
+                    resolve_dns=True,
+                )
+            async with client.stream(
+                method, current_url, headers=current_headers, timeout=timeout
+            ) as response:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if location:
+                        next_url = urljoin(current_url, location)
+                        current_headers = self._strip_auth_on_cross_origin(
+                            current_headers, current_url, next_url
+                        )
+                        current_url = next_url
+                        continue
+                yield response
+                return
+        raise ValueError(f"too many redirects (>{max_redirects})")
 
     def _spawn(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
@@ -392,9 +492,10 @@ class Updater:
     # -- checking ----------------------------------------------------------
     async def _check_github(self, source: dict[str, Any]) -> tuple[str, str, str]:
         repo = source["spec"]
-        client = self._client()
-        response = await client.get(
+        response = await self._request_safe(
+            "GET",
             f"https://api.github.com/repos/{repo}/releases",
+            validate_ssrf=False,
             headers=self._github_headers(),
             params={"per_page": 15},
             timeout=20,
@@ -462,13 +563,9 @@ class Updater:
         Some manifests point ``apk_url`` at a landing page rather than the file,
         so only keys whose value actually ends in .apk are accepted.
         """
-        spec_url = validate_source_url(
-            source["spec"],
-            allow_private=self._s.allow_private_sources,
-            resolve_dns=True,
+        response = await self._request_safe(
+            "GET", source["spec"], validate_ssrf=True, timeout=20
         )
-        client = self._client()
-        response = await client.get(spec_url, timeout=20)
         response.raise_for_status()
         data = response.json()
 
@@ -499,17 +596,18 @@ class Updater:
         raise RuntimeError("manifest has no .apk download URL")
 
     async def _check_url(self, source: dict[str, Any]) -> tuple[str, str, str]:
-        url = validate_source_url(
-            source["spec"],
-            allow_private=self._s.allow_private_sources,
-            resolve_dns=True,
-        )
-        client = self._client()
-        response = await client.head(url, timeout=20)
+        url = source["spec"]
+        response = await self._request_safe("HEAD", url, validate_ssrf=True, timeout=20)
         if response.status_code in (403, 405, 501):
             # Plenty of CDNs reject HEAD; a one-byte range GET still yields
             # the headers without pulling the whole file.
-            response = await client.get(url, headers={"Range": "bytes=0-0"}, timeout=20)
+            response = await self._request_safe(
+                "GET",
+                url,
+                validate_ssrf=True,
+                headers={"Range": "bytes=0-0"},
+                timeout=20,
+            )
         response.raise_for_status()
 
         version = ""
@@ -719,6 +817,9 @@ class Updater:
             transfer = (await self._store.transfers()).get(source_id)
             if not matching_transfer(transfer, source["latest_version"], source["latest_url"]):
                 return
+            # Avoid redownloading/reinstalling if resume_transfers() already finished this release.
+            if transfer["state"] in ("done", "failed"):
+                return
             try:
                 if transfer["state"] != "ready" or not self._cache(source_id).is_file():
                     await self._prepare(source, transfer, requested=bool(transfer["requested"]))
@@ -727,6 +828,7 @@ class Updater:
                     install_if_online
                     and self._probe.state.online
                     and transfer
+                    and transfer["state"] == "ready"
                     and (source["auto_install"] or transfer["requested"])
                 ):
                     await self._apply(source)
@@ -736,12 +838,13 @@ class Updater:
     async def _prepare(self, source: dict, transfer: dict | None, requested: bool) -> None:
         sid = source["id"]
         if matching_transfer(transfer, source["latest_version"], source["latest_url"]):
+            if transfer["state"] == "done":
+                return
             if requested:
                 await self._store.request_transfer(sid)
             if transfer["state"] in ("ready", "installing") and self._cache(sid).is_file():
                 return
-            if transfer["state"] != "done":
-                requested = requested or bool(transfer["requested"])
+            requested = requested or bool(transfer["requested"])
         await self._store.start_transfer(sid, source["latest_version"], source["latest_url"], requested)
         self._emit_transfer(sid, "downloading", version=source["latest_version"])
         try:
@@ -763,13 +866,8 @@ class Updater:
         self._clear_partials(source["id"], keep=partial)
 
         raw_url = str(source["latest_url"] or "")
-        if source["kind"] in ("json", "url"):
-            raw_url = validate_source_url(
-                raw_url,
-                allow_private=self._s.allow_private_sources,
-                resolve_dns=True,
-            )
-        else:
+        validate_ssrf = source["kind"] in ("json", "url")
+        if not validate_ssrf:
             raw_url = self._apply_github_mirror(raw_url)
         target = httpx.URL(raw_url)
         headers = {}
@@ -789,8 +887,9 @@ class Updater:
                         headers["If-Range"] = str(validator)
                 except (OSError, ValueError):
                     pass
-        client = self._client()
-        async with client.stream("GET", target, headers=headers, timeout=600) as response:
+        async with self._stream_safe(
+            "GET", raw_url, validate_ssrf=validate_ssrf, headers=headers, timeout=600
+        ) as response:
             if response.status_code == 416:
                 partial.unlink(missing_ok=True)
                 meta_path.unlink(missing_ok=True)
@@ -803,7 +902,8 @@ class Updater:
             last_modified = response.headers.get("last-modified", "").strip()
             if etag or last_modified:
                 try:
-                    meta_path.write_text(
+                    await asyncio.to_thread(
+                        meta_path.write_text,
                         json.dumps(
                             {
                                 "url": source["latest_url"],
@@ -816,9 +916,12 @@ class Updater:
                     )
                 except OSError:
                     pass
-            with partial.open("ab" if resume_from else "wb") as handle:
+            handle = await asyncio.to_thread(partial.open, "ab" if resume_from else "wb")
+            try:
                 async for chunk in response.aiter_bytes(1 << 16):
-                    handle.write(chunk)
+                    await asyncio.to_thread(handle.write, chunk)
+            finally:
+                await asyncio.to_thread(handle.close)
         try:
             info = await asyncio.to_thread(read_apk_info, partial)
         except ValueError:

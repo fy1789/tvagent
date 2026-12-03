@@ -42,7 +42,7 @@ from .domains import (
 )
 from .notify import Notifier
 from .store import Store
-from .domains.observe import read_apk_info
+from .domains.observe import _extract_icon, read_apk_info
 
 WEB_DIR = Path(__file__).parent / "web"
 log = logging.getLogger("tvagent")
@@ -136,9 +136,10 @@ async def _run_next_job(ctx: Ctx) -> bool:
         result: dict[str, Any] = {}
         if not already_installed:
             result = await ctx.deployer.install(apk)
-        # Extract icon and record label so the app wall updates immediately.
-        icon_dest = ctx.settings.icons_dir / f"{info.package}.png"
-        await asyncio.to_thread(read_apk_info, apk, icon_out=icon_dest)
+        # Reuse already-parsed icon candidates from the first aapt pass instead of running aapt twice.
+        if info.icon_candidates:
+            icon_dest = ctx.settings.icons_dir / f"{info.package}.png"
+            await asyncio.to_thread(_extract_icon, apk, list(info.icon_candidates), icon_dest)
         await ctx.store.upsert_app(info.package, info.label, info.version)
     except Exception as exc:  # noqa: BLE001 - surfaced through /api/jobs
         if isinstance(exc, (DeviceOffline, AdbServerDown, AdbTimeout)) and job["attempts"] < 3:
