@@ -230,12 +230,22 @@ async def _sleep_worker(ctx: Ctx) -> None:
 
 
 async def _verifier_watch(ctx: Ctx) -> None:
-    """Check whether TCL verifier packages were left disabled when the TV comes online."""
+    """Persist device presence transitions and check verifier state on online."""
     queue = ctx.probe.subscribe()
     try:
         while True:
             event = await queue.get()
-            if event.get("kind") != "device.online":
+            kind = event.get("kind")
+            if kind in ("device.online", "device.offline"):
+                state = event.get("state") or {}
+                await ctx.store.add_event(
+                    kind,
+                    {
+                        "reason": state.get("reason"),
+                        "adb_state": state.get("adb_state"),
+                    },
+                )
+            if kind != "device.online":
                 continue
             try:
                 disabled = await ctx.deployer.disabled_verifiers()

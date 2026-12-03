@@ -109,6 +109,19 @@ Web UI 默认**不自动刷新**，点按钮才抓一次，并且总是带 `fres
 
 读设备当前的 logcat 缓冲区（`logcat -d -t N`），不读磁盘归档。归档每 32 MB 才轮转，刚发生的问题可能还没落盘，这个接口就是补这个窗口。`lines` 上限 2000，过滤级别与 `TVAGENT_LOGCAT_FILTER` 一致。
 
+### `GET /api/events/history?limit=50`
+
+读取持久化在 SQLite `events` 表中的近期事件（上下线、装包结果、定时待机、安装器告警等），`limit` 上限 200。
+
+```json
+{
+  "events": [
+    {"id": 12, "ts": 1762598400.1, "kind": "device.online", "payload": {"reason": "tcp open", "adb_state": "device"}}
+  ],
+  "count": 1
+}
+```
+
 ### `GET /api/events`
 
 SSE。事件类型：`hello`、`device.online`、`device.offline`、`job.updated`、`transfer.updated`。15 秒无事件发一次注释帧保活。
@@ -314,6 +327,8 @@ data: {"kind":"transfer.updated","ts":1762598402.3,"source_id":1,"delivery":{"st
     "kind": "github",
     "spec": "yuliskov/SmartTube",
     "asset_pattern": "arm64-v8a",
+    "version_regex": "",
+    "include_prerelease": false,
     "auto_install": false,
     "installed": "32.71",
     "latest": "32.71s",

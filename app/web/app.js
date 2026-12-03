@@ -172,6 +172,8 @@ function switchPane(pane) {
     loadDeviceInfo();
     refreshStatus();
     loadLogTail();
+    loadPresets();
+    loadEventsHistory();
     loadSleep();
   }
 }
@@ -191,6 +193,8 @@ function setOnline(next, reason) {
     if (btn.dataset.key === "power") return;
     btn.disabled = !next;
   });
+  const standbyBtn = $("standbyBtn");
+  if (standbyBtn) standbyBtn.disabled = !next;
 
   const shotBtn = $("shotBtn");
   if (shotBtn) shotBtn.disabled = !next || shotBusy;
@@ -379,6 +383,12 @@ $("screenCard").addEventListener("click", () => {
 
 // ---------- remote keys ---------------------------------------------------
 async function sendKey(name) {
+  if (name === "power") {
+    const ok = window.confirm(
+      "确认发送电源键？如果电视进入待机，Wi-Fi 会断开，后续无法通过网络远程唤醒。"
+    );
+    if (!ok) return;
+  }
   try {
     await api(`/api/key/${name}`, { method: "POST" });
   } catch (err) {
@@ -388,6 +398,19 @@ async function sendKey(name) {
 
 document.querySelectorAll("[data-key]").forEach((btn) => {
   btn.addEventListener("click", () => sendKey(btn.dataset.key));
+});
+
+$("standbyBtn").addEventListener("click", async () => {
+  const ok = window.confirm(
+    "确认让电视立即待机（SLEEP）？待机后电视断网，无法远程唤醒，只能用物理遥控器开机。"
+  );
+  if (!ok) return;
+  try {
+    await api("/api/screen", { method: "POST", body: JSON.stringify({ on: false }) });
+    toast("已发送待机指令");
+  } catch (err) {
+    toast(err.message, true);
+  }
 });
 
 document.addEventListener("keydown", (event) => {
@@ -421,6 +444,29 @@ $("typeForm").addEventListener("submit", async (event) => {
     input.value = "";
   } catch (err) {
     toast(err.message, true);
+  }
+});
+
+$("pushVideoForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("pushVideoSrc");
+  const btn = $("pushVideoBtn");
+  const src = input.value.trim();
+  if (!src) return;
+  btn.disabled = true;
+  btn.textContent = "推送中…";
+  try {
+    const res = await api("/api/push", {
+      method: "POST",
+      body: JSON.stringify({ kind: "video", src }),
+    });
+    toast(`已推送播放：${res.playing || src}`);
+    input.value = "";
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "推送";
   }
 });
 
@@ -536,6 +582,25 @@ async function runAppAction(pkg, action, label) {
 }
 
 document.addEventListener("click", closeAppMenus);
+
+$("refreshAppsBtn").addEventListener("click", async (event) => {
+  const btn = event.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "刷新中…";
+  toast("正在拉取 APK 解析应用信息，约需 20–40 秒…");
+  try {
+    const res = await api("/api/apps/refresh?force=1", { method: "POST" });
+    if (res.skipped) toast(res.skipped);
+    else toast(`刷新完成：解析 ${res.resolved ?? 0}/${res.total ?? 0}`);
+    await loadApps();
+    await loadPkgOptions();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "刷新缓存";
+  }
+});
 
 // ---------- install -------------------------------------------------------
 const dropzone = $("dropzone");
@@ -808,6 +873,9 @@ function renderSource(source) {
   if (source.auto_install) {
     tags.push(`<span class="tag on" title="检测到新版本会自动安装">自动装</span>`);
   }
+  if (source.include_prerelease) {
+    tags.push(`<span class="tag" title="包含预发布版本">预发布</span>`);
+  }
 
   const actions = [];
   const state = source.delivery?.state;
@@ -820,6 +888,13 @@ function renderSource(source) {
   }
   actions.push(`<button class="key small" data-act="check" data-id="${source.id}">检查</button>`);
   actions.push(
+    `<button class="key small" data-act="toggle-auto" data-id="${source.id}" data-val="${source.auto_install ? "0" : "1"}">${source.auto_install ? "关自动装" : "开自动装"}</button>`
+  );
+  actions.push(
+    `<button class="key small" data-act="toggle-enabled" data-id="${source.id}" data-val="${source.enabled ? "0" : "1"}">${source.enabled ? "停用" : "启用"}</button>`
+  );
+  actions.push(`<button class="key small" data-act="edit" data-id="${source.id}">编辑</button>`);
+  actions.push(
     `<button class="key small ghost" data-act="delete" data-id="${source.id}">删除</button>`
   );
 
@@ -827,6 +902,19 @@ function renderSource(source) {
   const errLine = error ? `<div class="src-err">${escapeHtml(error)}</div>` : "";
   const warning = source.delivery?.warning;
   const warnLine = warning ? `<div class="src-warn">${escapeHtml(warning)}</div>` : "";
+  const editing = editingSourceId === source.id;
+  const editForm = editing
+    ? `<form class="src-edit" data-edit-form="${source.id}">` +
+      `<input name="spec" value="${escapeHtml(source.spec || "")}" placeholder="spec" required>` +
+      `<input name="asset_pattern" value="${escapeHtml(source.asset_pattern || "")}" placeholder="asset_pattern（留空自动）">` +
+      `<input name="version_regex" value="${escapeHtml(source.version_regex || "")}" placeholder="version_regex（可选）">` +
+      `<label class="qopt"><input type="checkbox" name="include_prerelease"${source.include_prerelease ? " checked" : ""}> 预发布</label>` +
+      `<label class="qopt"><input type="checkbox" name="auto_install"${source.auto_install ? " checked" : ""}> 自动装</label>` +
+      `<label class="qopt"><input type="checkbox" name="enabled"${source.enabled ? " checked" : ""}> 启用</label>` +
+      `<button class="key small primary" type="submit">保存</button>` +
+      `<button class="key small ghost" type="button" data-act="cancel-edit" data-id="${source.id}">取消</button>` +
+      `</form>`
+    : "";
 
   return (
     `<div class="src-row">` +
@@ -837,6 +925,7 @@ function renderSource(source) {
     warnLine +
     `</div>` +
     `<div class="src-actions">${actions.join("")}</div>` +
+    editForm +
     `</div>`
   );
 }
@@ -872,6 +961,8 @@ function renderRateBanner(rate) {
 let subscribedPackages = new Set();
 let sourcesLoading = false;
 let sourcesTimer = null;
+let editingSourceId = null;
+let cachedSources = [];
 
 function scheduleSourcesFallback() {
   clearTimeout(sourcesTimer);
@@ -905,6 +996,7 @@ async function loadSources() {
   sourcesLoading = true;
   try {
     const { sources, rate_limit: rateLimit } = await api("/api/sources");
+    cachedSources = sources;
     subscribedPackages = new Set(sources.map((item) => item.package));
     renderRateBanner(rateLimit);
     if (!sources.length) {
@@ -912,20 +1004,64 @@ async function loadSources() {
         '<div class="empty">还没有订阅源，展开下面的「添加订阅源」。</div>';
       return;
     }
-    $("sourceList").innerHTML = sources.map(renderSource).join("");
-    $("sourceList").querySelectorAll("[data-act]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = Number(btn.dataset.id);
-        if (btn.dataset.act === "check") checkSource(id, btn);
-        else if (btn.dataset.act === "install") installSource(id, btn);
-        else deleteSource(id);
-      });
-    });
+    renderSourceList();
   } catch (err) {
     $("sourceList").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
   } finally {
     sourcesLoading = false;
     scheduleSourcesFallback();
+  }
+}
+
+function renderSourceList() {
+  $("sourceList").innerHTML = cachedSources.map(renderSource).join("");
+  $("sourceList").querySelectorAll("[data-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.id);
+      const act = btn.dataset.act;
+      if (act === "check") checkSource(id, btn);
+      else if (act === "install") installSource(id, btn);
+      else if (act === "toggle-auto") patchSource(id, { auto_install: btn.dataset.val === "1" });
+      else if (act === "toggle-enabled") patchSource(id, { enabled: btn.dataset.val === "1" });
+      else if (act === "edit") {
+        editingSourceId = editingSourceId === id ? null : id;
+        renderSourceList();
+      } else if (act === "cancel-edit") {
+        editingSourceId = null;
+        renderSourceList();
+      } else if (act === "delete") deleteSource(id);
+    });
+  });
+  $("sourceList").querySelectorAll("[data-edit-form]").forEach((form) => {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const id = Number(form.dataset.editForm);
+      const body = {
+        spec: form.elements.spec.value.trim(),
+        asset_pattern: form.elements.asset_pattern.value.trim(),
+        version_regex: form.elements.version_regex.value.trim(),
+        include_prerelease: form.elements.include_prerelease.checked,
+        auto_install: form.elements.auto_install.checked,
+        enabled: form.elements.enabled.checked,
+      };
+      const ok = await patchSource(id, body);
+      if (ok) editingSourceId = null;
+    });
+  });
+}
+
+async function patchSource(id, fields) {
+  try {
+    await api(`/api/sources/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(fields),
+    });
+    toast("订阅源已更新");
+    await loadSources();
+    return true;
+  } catch (err) {
+    toast(err.message, true);
+    return false;
   }
 }
 
@@ -1002,6 +1138,8 @@ $("addSourceForm").addEventListener("submit", async (event) => {
     kind: $("srcKind").value,
     spec: $("srcSpec").value.trim(),
     asset_pattern: $("srcPattern").value.trim(),
+    version_regex: $("srcVerRegex").value.trim(),
+    include_prerelease: $("srcPrerelease").checked,
     auto_install: $("srcAuto").checked,
   };
   try {
@@ -1111,6 +1249,148 @@ $("sleepSave").addEventListener("click", saveSleep);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && activePane === "system") loadLogTail();
 });
+
+// ---------- archive log search / presets / home / events ------------------
+$("archiveLogForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const btn = $("archiveLogBtn");
+  btn.disabled = true;
+  btn.textContent = "检索中…";
+  try {
+    const q = new URLSearchParams({
+      needle: $("archiveNeedle").value.trim(),
+      package: $("archivePkg").value.trim(),
+      limit: String(Math.max(1, Math.min(2000, Number($("archiveLimit").value) || 200))),
+    });
+    const { count, lines } = await api(`/api/logs?${q.toString()}`);
+    $("archiveLogCount").textContent = `${count} 行`;
+    const out = $("archiveLogOut");
+    out.textContent = lines.length ? lines.join("\n") : "（归档日志中无匹配结果）";
+    out.scrollTop = out.scrollHeight;
+  } catch (err) {
+    $("archiveLogOut").textContent = `检索失败：${err.message}`;
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "检索";
+  }
+});
+
+let loadedPresets = null;
+async function loadPresets() {
+  const sel = $("presetSelect");
+  if (!sel || loadedPresets) return;
+  try {
+    const { presets } = await api("/api/presets");
+    loadedPresets = presets;
+    sel.innerHTML = Object.keys(presets)
+      .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+      .join("");
+  } catch (err) {
+    $("presetResult").innerHTML = `<div class="note">预设加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+$("presetForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const name = $("presetSelect").value;
+  if (!name) return;
+  const pkg = $("presetPkg").value.trim();
+  const btn = $("presetRunBtn");
+  btn.disabled = true;
+  btn.textContent = "执行中…";
+  try {
+    const q = pkg ? `?package=${encodeURIComponent(pkg)}` : "";
+    const { results } = await api(`/api/preset/${encodeURIComponent(name)}${q}`, { method: "POST" });
+    $("presetResult").innerHTML = results
+      .map(
+        (r) =>
+          `<div class="line"><span class="mark ${r.ok ? "ok" : "bad"}">${r.ok ? "✓" : "✗"}</span>` +
+          `<div><div><code>${escapeHtml(r.cmd)}</code></div>` +
+          (r.output ? `<div class="note">${escapeHtml(r.output)}</div>` : "") +
+          `</div></div>`
+      )
+      .join("");
+    toast(`预设 ${name} 执行完毕`);
+  } catch (err) {
+    $("presetResult").innerHTML = `<div class="warn">${escapeHtml(err.message)}</div>`;
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "执行预设";
+  }
+});
+
+$("homeForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const component = $("homeComponent").value.trim();
+  if (!component) return;
+  const btn = $("homeSetBtn");
+  btn.disabled = true;
+  btn.textContent = "设置中…";
+  try {
+    const res = await api("/api/home", {
+      method: "POST",
+      body: JSON.stringify({ component }),
+    });
+    $("homeResult").innerHTML =
+      `<div class="line"><span class="mark ${res.ok ? "ok" : "bad"}">${res.ok ? "✓" : "✗"}</span>` +
+      `<span>${escapeHtml(res.component)}${res.output ? ` · ${escapeHtml(res.output)}` : ""}</span></div>`;
+    toast(res.ok ? "默认桌面已更新" : "设置失败", !res.ok);
+  } catch (err) {
+    $("homeResult").innerHTML = `<div class="warn">${escapeHtml(err.message)}</div>`;
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "设为主桌面";
+  }
+});
+
+const EVENT_LABEL = {
+  "device.online": "设备上线",
+  "device.offline": "设备离线",
+  "device.sleep": "定时待机",
+  "job.done": "装包完成",
+  "job.failed": "装包失败",
+  "verifier.disabled": "安装器异常禁用",
+};
+
+async function loadEventsHistory() {
+  const list = $("eventsList");
+  const note = $("eventsNote");
+  if (!list) return;
+  try {
+    const { events } = await api("/api/events/history?limit=40");
+    list.replaceChildren(
+      ...events.map((evt) => {
+        const li = document.createElement("li");
+        const title = document.createElement("div");
+        const label = EVENT_LABEL[evt.kind] || evt.kind;
+        const ts = new Date(evt.ts * 1000).toLocaleString();
+        title.textContent = `${label} · ${ts}`;
+        li.append(title);
+        const detailText = evt.payload && Object.keys(evt.payload).length
+          ? Object.entries(evt.payload)
+              .filter(([, v]) => v !== null && v !== undefined && v !== "")
+              .map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(",") : v}`)
+              .join(" · ")
+          : "";
+        if (detailText) {
+          const detail = document.createElement("div");
+          detail.className = "note";
+          detail.textContent = detailText;
+          li.append(detail);
+        }
+        return li;
+      })
+    );
+    note.textContent = events.length ? "" : "暂无历史事件";
+  } catch (err) {
+    note.textContent = `读取事件失败：${err.message}`;
+  }
+}
+
+$("eventsRefreshBtn").addEventListener("click", loadEventsHistory);
 
 function renderDiagnosis(diag) {
   const rows = diag.checks

@@ -267,6 +267,12 @@ main {
   letter-spacing: .2px;
 }
 
+.head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .count { font-size: 12px; color: var(--dim); }
 
 /* ---------- screen ---------- */
@@ -447,6 +453,80 @@ main {
 }
 
 .typebar input:focus { outline: 1px solid var(--accent); }
+
+.mini-panel {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 2px;
+}
+
+.mini-panel summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.mini-panel summary:hover { color: var(--fg); }
+
+.inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.inline-form input,
+.inline-form select {
+  flex: 1 1 150px;
+  min-width: 0;
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--fg);
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.inline-form input[type="number"] {
+  flex: 0 0 84px;
+}
+
+.inline-form input:focus,
+.inline-form select:focus { outline: 1px solid var(--accent); }
+
+.divider {
+  height: 1px;
+  background: var(--line);
+  margin: 12px 0;
+}
+
+.src-edit {
+  width: 100%;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  align-items: center;
+}
+
+.src-edit input[type="text"],
+.src-edit input:not([type]) {
+  flex: 1 1 160px;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--fg);
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.src-edit input:focus { outline: 1px solid var(--accent); }
 
 /* ---------- install ---------- */
 .dropzone {

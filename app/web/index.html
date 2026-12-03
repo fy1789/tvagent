@@ -55,8 +55,9 @@
     </div>
 
     <div class="card pad">
-      <div class="row row-2">
+      <div class="row row-3">
         <button class="key danger" data-key="power">电源</button>
+        <button class="key danger" id="standbyBtn">待机</button>
         <button class="key" data-key="play_pause">播放 / 暂停</button>
       </div>
 
@@ -83,6 +84,14 @@
         <input id="typeInput" placeholder="向电视输入文字（仅 ASCII）" autocomplete="off">
         <button class="key" type="submit">发送</button>
       </form>
+
+      <details class="mini-panel">
+        <summary>推视频上屏</summary>
+        <form class="typebar" id="pushVideoForm">
+          <input id="pushVideoSrc" placeholder="http(s) 视频链接或 /data/media 下文件名" autocomplete="off">
+          <button class="key small primary" type="submit" id="pushVideoBtn">推送</button>
+        </form>
+      </details>
     </div>
   </section>
 
@@ -120,7 +129,10 @@
     <div class="card">
       <div class="card-head">
         <h3>已装应用</h3>
-        <span class="count" id="appCount"></span>
+        <div class="head-actions">
+          <span class="count" id="appCount"></span>
+          <button class="key small" id="refreshAppsBtn" title="重新拉取全部 APK 解析名称和版本">刷新缓存</button>
+        </div>
       </div>
       <div class="grid" id="appList"></div>
     </div>
@@ -148,7 +160,9 @@
             <option value="url">直链</option>
           </select>
           <input id="srcSpec" placeholder="owner/repo、JSON 地址或 APK 直链" required>
-          <input id="srcPattern" placeholder="留空：按本机 ABI 自动选">
+          <input id="srcPattern" placeholder="asset 正则（留空按本机 ABI 自动选）">
+          <input id="srcVerRegex" placeholder="version_regex（直链提取版本，可选）">
+          <label class="qopt"><input type="checkbox" id="srcPrerelease"> 含预发布版</label>
           <label class="qopt"><input type="checkbox" id="srcAuto"> 检测到就自动装</label>
           <button class="key primary" type="submit">添加</button>
         </form>
@@ -189,10 +203,53 @@
     <div class="card">
       <div class="card-head">
         <h3>实时日志</h3>
-        <label class="qopt"><input type="checkbox" id="logAuto" checked> 自动刷新</label>
-        <button class="key small" id="logBtn">刷新</button>
+        <div class="head-actions">
+          <label class="qopt"><input type="checkbox" id="logAuto" checked> 自动刷新</label>
+          <button class="key small" id="logBtn">刷新</button>
+        </div>
       </div>
       <pre class="log-tail" id="logTail">打开此页时读取最近 200 行</pre>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>归档日志检索</h3>
+        <span class="count" id="archiveLogCount"></span>
+      </div>
+      <form class="inline-form" id="archiveLogForm">
+        <input id="archiveNeedle" placeholder="关键词（如 Exception / ActivityManager）" autocomplete="off">
+        <input id="archivePkg" placeholder="包名（可选）" autocomplete="off">
+        <input id="archiveLimit" type="number" min="1" max="2000" value="200" title="最大返回条数">
+        <button class="key small primary" type="submit" id="archiveLogBtn">检索</button>
+      </form>
+      <pre class="log-tail" id="archiveLogOut">输入关键词或包名，检索磁盘归档 logcat</pre>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>权限预设与默认桌面</h3></div>
+      <form class="inline-form" id="presetForm">
+        <select id="presetSelect"></select>
+        <input id="presetPkg" list="pkgOptions" placeholder="包名（launcher 预设必填）" autocomplete="off">
+        <button class="key small primary" type="submit" id="presetRunBtn">执行预设</button>
+      </form>
+      <div class="result" id="presetResult"></div>
+      <div class="divider"></div>
+      <form class="inline-form" id="homeForm">
+        <input id="homeComponent" placeholder="默认桌面 Component，如 app.orchard.tv/app.orchard.tv.MainActivity" autocomplete="off">
+        <button class="key small primary" type="submit" id="homeSetBtn">设为主桌面</button>
+      </form>
+      <div class="result" id="homeResult"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>近期事件</h3>
+        <button class="key small" id="eventsRefreshBtn">刷新</button>
+      </div>
+      <div class="result">
+        <div class="note" id="eventsNote"></div>
+        <ul id="eventsList" class="install-jobs"></ul>
+      </div>
     </div>
 
     <div class="card">

@@ -189,6 +189,13 @@ async def logs_tail(c: Ctx = Depends(ctx), lines: int = 200) -> dict[str, Any]:
     return {"count": len(items), "lines": items}
 
 
+@router.get("/events/history")
+async def events_history(c: Ctx = Depends(ctx), limit: int = 50) -> dict[str, Any]:
+    """Recent persisted events (online/offline, installs, scheduled sleep, verifier alerts)."""
+    items = await c.store.recent_events(limit=max(1, min(limit, 200)))
+    return {"events": items, "count": len(items)}
+
+
 @router.get("/events")
 async def events(request: Request, c: Ctx = Depends(ctx)) -> StreamingResponse:
     queue = c.probe.subscribe()
@@ -443,6 +450,7 @@ async def list_sources(c: Ctx = Depends(ctx)) -> dict[str, Any]:
                 "kind": row["kind"],
                 "spec": row["spec"],
                 "asset_pattern": row["asset_pattern"],
+                "version_regex": row["version_regex"],
                 "include_prerelease": bool(row["include_prerelease"]),
                 "auto_install": bool(row["auto_install"]),
                 "enabled": bool(row["enabled"]),
