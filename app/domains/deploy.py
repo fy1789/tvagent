@@ -1,0 +1,202 @@
+"""Deploy domain: APK install with TCL verifier bypass, permission presets.
+
+TCL ships a modified PackageInstaller that only accepts launchers whose package
+is whitelisted or whose signature matches the stock launcher. Anything else
+fails with INSTALL_FAILED_VERIFICATION_FAILURE.
+
+The working trick is to leave PMS with no verifier bound: disable the installer
+package, install, re-enable. The window is short and the re-enable lives in a
+``finally`` block, because leaving the installer disabled breaks on-device
+installs until someone fixes it by hand.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from shlex import quote
+from pathlib import Path
+from typing import Any
+
+from ..adblink import AdbClient, AdbError, Probe
+from ..adblink.safe import quote_arg, valid_component, valid_package
+from ..config import Settings
+
+log = logging.getLogger("tvagent.deploy")
+
+VERIFIER_PACKAGES = ("com.android.packageinstaller", "com.google.android.packageinstaller")
+
+PRESETS: dict[str, list[str]] = {
+    # Aerial launcher: WRITE_SECURE_SETTINGS for screensaver_components,
+    # appops for the guard service and self-update path.
+    "aerial": [
+        "pm grant app.orchard.tv android.permission.WRITE_SECURE_SETTINGS",
+        "pm grant app.orchard.tv android.permission.ACCESS_FINE_LOCATION",
+        "appops set app.orchard.tv SYSTEM_ALERT_WINDOW allow",
+        "appops set app.orchard.tv WRITE_SETTINGS allow",
+        "appops set app.orchard.tv REQUEST_INSTALL_PACKAGES allow",
+        "appops set app.orchard.tv GET_USAGE_STATS allow",
+        "appops set app.orchard.tv ACCESS_RESTRICTED_SETTINGS allow",
+        "appops set app.orchard.tv AUTO_START allow",
+        "appops set app.orchard.tv ASSOC_START allow",
+        "cmd notification allow_listener app.orchard.tv/app.orchard.tv.guard.RevivalListener",
+    ],
+    # tvhome-zh / Tarang / Tigris only need usage stats for their own widgets.
+    "launcher": [
+        "appops set {pkg} GET_USAGE_STATS allow",
+        "appops set {pkg} SYSTEM_ALERT_WINDOW allow",
+    ],
+}
+
+_FAILURE_RE = re.compile(r"Failure \[([A-Z_]+)\]")
+
+
+class Deployer:
+    def __init__(self, settings: Settings, adb: AdbClient, probe: Probe) -> None:
+        self._s = settings
+        self._adb = adb
+        self._probe = probe
+
+    async def install_standard(self, apk: Path) -> dict[str, Any]:
+        self._probe.require_online()
+        out = await self._adb.run(["install", "-r", str(apk)], timeout=self._s.long_timeout)
+        text = out.decode("utf-8", "replace").strip()
+        if "Success" not in text.splitlines():
+            raise AdbError(text[-400:] or "Package Manager did not confirm installation")
+        return {"ok": True, "steps": [{"step": "install", "ok": True, "output": text[-400:]}]}
+
+    async def installed_code(self, package: str) -> int | None:
+        self._probe.require_online()
+        raw = await self._adb.shell(f"pm list packages --show-versioncode {quote(package)}")
+        for line in raw.splitlines():
+            found, sep, version = line.partition(" versionCode:")
+            # Multi-user output can add lines we do not care about; skip them
+            # instead of failing the whole lookup.
+            if not sep or not found.startswith("package:"):
+                continue
+            version = version.strip()
+            if not version.isdecimal():
+                continue
+            if found == f"package:{package}":
+                return int(version)
+        return None
+
+    # -- verifier bypass ---------------------------------------------------
+    async def _installed(self) -> str | None:
+        raw = await self._adb.shell("pm list packages", timeout=20)
+        present = {
+            line.removeprefix("package:").strip()
+            for line in raw.splitlines()
+            if line.startswith("package:")
+        }
+        for pkg in VERIFIER_PACKAGES:
+            if pkg in present:
+                return pkg
+        return None
+
+    async def _is_disabled(self, pkg: str) -> bool:
+        raw = await self._adb.shell("pm list packages -d", timeout=20)
+        return f"package:{pkg}" in raw
+
+    async def install(self, apk: Path) -> dict[str, Any]:
+        """Install an APK, temporarily unbinding the TCL verifier.
+
+        This is the only install path for uploads, queued jobs and update
+        subscriptions alike: a bare ``adb install`` is rejected by TCL's
+        PackageInstaller with INSTALL_FAILED_VERIFICATION_FAILURE.
+        """
+        self._probe.require_online()
+        steps: list[dict[str, Any]] = []
+        warning: str | None = None
+
+        verifier = await self._installed()
+        was_disabled = False
+        if verifier:
+            was_disabled = await self._is_disabled(verifier)
+            steps.append({"step": "probe", "verifier": verifier, "already_disabled": was_disabled})
+
+        try:
+            if verifier and not was_disabled:
+                await self._adb.shell(f"pm disable-user {quote_arg(verifier)}", timeout=20)
+                steps.append({"step": "disable", "target": verifier, "ok": True})
+
+            out = await self._adb.run(
+                ["install", "-r", "-g", str(apk)],
+                timeout=self._s.long_timeout,
+                check=False,
+            )
+            text = out.decode("utf-8", "replace").strip()
+            ok = "Success" in text
+            steps.append({"step": "install", "ok": ok, "output": text[-400:]})
+            if not ok:
+                failure = _FAILURE_RE.search(text)
+                raise RuntimeError(
+                    f"install rejected: {failure.group(1) if failure else text[:200]}"
+                )
+        finally:
+            if verifier and not was_disabled:
+                warning = await self._restore(verifier, steps)
+
+        result: dict[str, Any] = {"ok": True, "steps": steps, "degraded": warning is not None}
+        if warning:
+            result["warning"] = warning
+        return result
+
+    async def _restore(self, verifier: str, steps: list[dict[str, Any]]) -> str | None:
+        """Re-enable the stock installer, returning a warning instead of raising.
+
+        A failure here leaves the TV unable to install anything from its own
+        UI, so it has to surface in the caller's result, not only in the logs.
+        """
+        try:
+            await self._adb.shell(f"pm enable {quote_arg(verifier)}", timeout=20)
+            steps.append({"step": "enable", "target": verifier, "ok": True})
+            return None
+        except Exception as exc:  # noqa: BLE001 - surfaced as a warning
+            warning = f"installer left disabled, run: adb shell pm enable {verifier}"
+            steps.append(
+                {
+                    "step": "enable",
+                    "target": verifier,
+                    "ok": False,
+                    "error": str(exc),
+                    "warning": warning,
+                }
+            )
+            log.error("%s (%s)", warning, exc)
+            return warning
+
+    # -- presets -----------------------------------------------------------
+    async def apply_preset(self, name: str, package: str = "") -> dict[str, Any]:
+        self._probe.require_online()
+        commands = PRESETS.get(name)
+        if not commands:
+            raise ValueError(f"unknown preset '{name}', valid: {', '.join(PRESETS)}")
+        results = []
+        for template in commands:
+            if "{pkg}" in template:
+                if not package:
+                    raise ValueError("this preset needs a package name")
+                command = template.replace("{pkg}", quote_arg(valid_package(package)))
+            else:
+                command = template
+
+            out = await self._adb.run(["shell", command], timeout=20, check=False)
+            text = out.decode("utf-8", "replace").strip()
+            # Unknown appops names are expected on this firmware and harmless.
+            ok = "Unknown operation" not in text and "Error" not in text
+            results.append({"cmd": command, "ok": ok, "output": text[:200]})
+        return {"preset": name, "results": results}
+
+    # -- home activity -----------------------------------------------------
+    async def set_home(self, component: str) -> dict[str, Any]:
+        self._probe.require_online()
+        component = valid_component(component)
+        out = await self._adb.run(
+            ["shell", f"cmd package set-home-activity {quote_arg(component)}"],
+            timeout=20,
+            check=False,
+        )
+        text = out.decode("utf-8", "replace").strip()
+        ok = "Error" not in text and "Exception" not in text
+        return {"component": component, "ok": ok, "output": text[:300]}

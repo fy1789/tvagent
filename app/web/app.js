@@ -1,0 +1,1119 @@
+const params = new URLSearchParams(location.search);
+const incoming = params.get("token");
+if (incoming) {
+  localStorage.setItem("tvagent.token", incoming);
+  // Do not leave the token in the address bar or browser history.
+  params.delete("token");
+  const rest = params.toString();
+  history.replaceState(null, "", location.pathname + (rest ? `?${rest}` : ""));
+}
+const token = localStorage.getItem("tvagent.token") || "";
+
+const $ = (id) => document.getElementById(id);
+
+let online = false;
+let shotBusy = false;
+let shotUrl = null;
+let apkFile = null;
+let installing = false;
+let activePane = "remote";
+
+// ---------- helpers -------------------------------------------------------
+function withToken(url) {
+  if (!token) return url;
+  const u = new URL(url, location.origin);
+  u.searchParams.set("token", token);
+  return u.toString();
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(withToken(path), {
+    ...options,
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail || `${res.status} ${res.statusText}`);
+  }
+  return res.json();
+}
+
+let toastTimer = null;
+function toast(message, isError = false) {
+  const el = $("toast");
+  el.textContent = message;
+  el.className = `toast show${isError ? " err" : ""}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.className = "toast"), 2200);
+}
+
+function escapeHtml(value) {
+  return String(value).replace(
+    /[&<>"']/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch])
+  );
+}
+
+function humanSize(bytes) {
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function humanDuration(seconds) {
+  const total = Math.max(0, Math.round(seconds || 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  if (hours) return `${hours} 小时 ${minutes} 分`;
+  return `${minutes} 分`;
+}
+
+function renderKv(el, rows) {
+  el.innerHTML = rows
+    .map(
+      ([key, value]) =>
+        `<dt>${escapeHtml(key)}</dt><dd class="${value ? "" : "dim"}">${escapeHtml(
+          value || "—"
+        )}</dd>`
+    )
+    .join("");
+}
+
+// ---------- theme ---------------------------------------------------------
+const THEME_KEY = "tvagent.theme";
+const THEME_ORDER = ["auto", "light", "dark"];
+const THEME_ICON = { auto: "◐", light: "☀", dark: "☾" };
+const THEME_LABEL = { auto: "跟随系统", light: "浅色", dark: "深色" };
+const LIGHT_QUERY = window.matchMedia("(prefers-color-scheme: light)");
+
+let themeMode = localStorage.getItem(THEME_KEY) || "auto";
+
+function applyTheme(mode) {
+  themeMode = THEME_ORDER.includes(mode) ? mode : "auto";
+  localStorage.setItem(THEME_KEY, themeMode);
+
+  const light = themeMode === "light" || (themeMode === "auto" && LIGHT_QUERY.matches);
+  document.documentElement.dataset.theme = light ? "light" : "dark";
+
+  const btn = $("themeBtn");
+  if (btn) {
+    btn.textContent = THEME_ICON[themeMode];
+    btn.title = `主题：${THEME_LABEL[themeMode]}`;
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = light ? "#f4f5f7" : "#121212";
+}
+
+$("themeBtn").addEventListener("click", () => {
+  const next = THEME_ORDER[(THEME_ORDER.indexOf(themeMode) + 1) % THEME_ORDER.length];
+  applyTheme(next);
+});
+
+// Only follow the OS while the user has not picked a fixed theme.
+LIGHT_QUERY.addEventListener("change", () => {
+  if (themeMode === "auto") applyTheme("auto");
+});
+
+applyTheme(themeMode);
+
+// `?theme=light|dark|auto` overrides the remembered choice, for links and for
+// taking screenshots of a specific theme.
+const urlTheme = params.get("theme");
+if (urlTheme) applyTheme(urlTheme);
+
+// ---------- tabs ----------------------------------------------------------
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => switchPane(btn.dataset.pane));
+});
+
+function switchPane(pane) {
+  activePane = pane;
+  localStorage.setItem("tvagent.pane", pane);
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.pane === pane);
+  });
+  document.querySelectorAll(".pane").forEach((el) => {
+    const on = el.dataset.pane === pane;
+    el.hidden = !on;
+    el.classList.toggle("is-active", on);
+  });
+  if (pane === "apps") loadApps();
+  if (pane === "updates") loadSources();
+  if (pane === "system") {
+    runDiagnose();
+    loadDeviceInfo();
+    refreshStatus();
+    loadLogTail();
+    loadSleep();
+  }
+}
+
+// ---------- status --------------------------------------------------------
+let statusTimer;
+let statusRequest = null;
+let statusEvents = null;
+
+function setOnline(next, reason) {
+  online = next;
+  const pill = $("statusPill");
+  pill.className = `status ${next ? "on" : "off"}`;
+  $("stateText").textContent = next ? "在线" : "离线";
+
+  document.querySelectorAll("[data-key]").forEach((btn) => {
+    if (btn.dataset.key === "power") return;
+    btn.disabled = !next;
+  });
+
+  const shotBtn = $("shotBtn");
+  if (shotBtn) shotBtn.disabled = !next || shotBusy;
+  const shotNote = $("shotNote");
+  if (shotNote) {
+    shotNote.textContent = next ? "点了才抓，不自动刷新" : reason || "电视不可达";
+  }
+
+  const queueOpt = $("queueOpt");
+  if (queueOpt) queueOpt.hidden = next || !apkFile;
+
+  if (!next) {
+    releaseShot();
+    $("screenCard").classList.remove("live");
+  }
+}
+
+function releaseShot() {
+  if (shotUrl) {
+    URL.revokeObjectURL(shotUrl);
+    shotUrl = null;
+  }
+  $("shot").removeAttribute("src");
+}
+
+async function refreshStatus() {
+  if (document.hidden || statusRequest) return;
+  clearTimeout(statusTimer);
+  const request = new AbortController();
+  statusRequest = request;
+  try {
+    const data = await api("/api/status", { signal: request.signal });
+    if (request.signal.aborted) return;
+    if (!data.online) {
+      setOnline(false, data.reason || "设备不可达");
+      $("metaText").textContent = data.reason || "—";
+      return;
+    }
+    setOnline(true);
+
+    const bits = [];
+    if (data.package) bits.push(data.package);
+    if (data.volume !== null && data.volume !== undefined) {
+      bits.push(`音量 ${data.volume}${data.muted ? " (静音)" : ""}`);
+    }
+    if (data.storage_used_pct !== null) bits.push(`存储 ${data.storage_used_pct}%`);
+    $("metaText").textContent = bits.join(" · ") || "—";
+
+    if (activePane === "system") {
+      renderStatusDetail(data);
+    }
+  } catch (err) {
+    if (request.signal.aborted) return;
+    setOnline(false, err.message);
+    $("metaText").textContent = err.message;
+  } finally {
+    if (statusRequest === request) {
+      statusRequest = null;
+      if (!document.hidden) {
+        const standby = !online && statusEvents && statusEvents.readyState === EventSource.OPEN;
+        statusTimer = setTimeout(refreshStatus, standby ? 30000 : 5000);
+      }
+    }
+  }
+}
+
+function stopStatusRefresh() {
+  clearTimeout(statusTimer);
+  statusRequest?.abort();
+  statusRequest = null;
+}
+
+function syncStatusVisibility() {
+  if (document.hidden) {
+    stopStatusRefresh();
+    statusEvents?.close();
+    statusEvents = null;
+    return;
+  }
+  if (!statusEvents && window.EventSource) {
+    const events = new EventSource(withToken("/api/events"));
+    statusEvents = events;
+    events.onmessage = ({ data }) => {
+      if (events !== statusEvents) return;
+      const { kind, state } = JSON.parse(data);
+      if (!state) return;
+      if (state.online) {
+        if (kind === "device.online") stopStatusRefresh();
+        setOnline(true);
+        refreshStatus();
+      } else {
+        stopStatusRefresh();
+        setOnline(false, state.reason);
+        $("metaText").textContent = state.reason || "设备不可达";
+        // Periodically reconcile in case the stream misses a transition.
+        statusTimer = setTimeout(refreshStatus, 30000);
+      }
+    };
+  }
+  refreshStatus();
+}
+
+function renderStatusDetail(data) {
+  const uptime = data.uptime_s
+    ? `${Math.floor(data.uptime_s / 3600)} 小时 ${Math.floor((data.uptime_s % 3600) / 60)} 分`
+    : null;
+  renderKv($("statusDetail"), [
+    ["前台应用", data.package],
+    ["Activity", data.activity],
+    ["屏幕", data.screen === "on" ? "亮" : "灭"],
+    ["音量", data.volume === null ? null : `${data.volume}${data.muted ? " (静音)" : ""}`],
+    ["亮度", data.brightness === null ? null : String(data.brightness)],
+    ["存储", data.storage_used_pct === null ? null : `${data.storage_used_pct}%`],
+    ["CPU 温度", data.cpu_temp_c === null ? null : `${data.cpu_temp_c} °C`],
+    ["运行时长", uptime],
+    ["已连接通路", data.tv_inputs ? data.tv_inputs.join(", ") : null],
+  ]);
+}
+
+// ---------- screenshot ----------------------------------------------------
+async function grabShot() {
+  if (shotBusy || !online) return;
+  shotBusy = true;
+  const btn = $("shotBtn");
+  const note = $("shotNote");
+  btn.disabled = true;
+  btn.textContent = "截取中…";
+
+  try {
+    const res = await fetch(withToken(`/api/screenshot?fresh=1&t=${Date.now()}`));
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || `HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    const previous = shotUrl;
+    shotUrl = URL.createObjectURL(blob);
+    $("shot").src = shotUrl;
+    if (previous) URL.revokeObjectURL(previous);
+    $("screenCard").classList.add("live");
+  } catch (err) {
+    $("screenCard").classList.remove("live");
+    note.textContent = err.message;
+    toast(err.message, true);
+  } finally {
+    shotBusy = false;
+    btn.disabled = false;
+    btn.textContent = "截取画面";
+  }
+}
+
+$("shotBtn").addEventListener("click", (event) => {
+  event.stopPropagation();
+  grabShot();
+});
+
+$("screenCard").addEventListener("click", () => {
+  if ($("screenCard").classList.contains("live")) grabShot();
+});
+
+// ---------- remote keys ---------------------------------------------------
+async function sendKey(name) {
+  try {
+    await api(`/api/key/${name}`, { method: "POST" });
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+document.querySelectorAll("[data-key]").forEach((btn) => {
+  btn.addEventListener("click", () => sendKey(btn.dataset.key));
+});
+
+document.addEventListener("keydown", (event) => {
+  const tag = (event.target.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  const map = {
+    ArrowUp: "up",
+    ArrowDown: "down",
+    ArrowLeft: "left",
+    ArrowRight: "right",
+    Enter: "ok",
+    Escape: "back",
+    Backspace: "back",
+    h: "home",
+    H: "home",
+    m: "mute",
+  };
+  const key = map[event.key];
+  if (!key) return;
+  event.preventDefault();
+  sendKey(key);
+});
+
+$("typeForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("typeInput");
+  const value = input.value;
+  if (!value) return;
+  try {
+    await api("/api/text", { method: "POST", body: JSON.stringify({ value }) });
+    input.value = "";
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+// ---------- apps ----------------------------------------------------------
+let appRetries = 0;
+
+async function loadApps() {
+  loadInstallJobs();
+  try {
+    const { apps, missing_labels: missing } = await api("/api/apps");
+    $("appCount").textContent = apps.length ? `${apps.length} 个` : "";
+    const list = $("appList");
+    list.innerHTML = "";
+    apps.forEach(({ package: pkg, label }) => {
+      const card = document.createElement("div");
+      card.className = "app-card";
+
+      const main = document.createElement("button");
+      main.className = "key app";
+      main.textContent = label || pkg;
+      main.title = pkg;
+      main.addEventListener("click", async () => {
+        try {
+          await api("/api/launch", { method: "POST", body: JSON.stringify({ package: pkg }) });
+          toast(`启动 ${label || pkg}`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+
+      const more = document.createElement("button");
+      more.className = "app-more";
+      more.textContent = "⋯";
+      more.title = "更多操作";
+      more.setAttribute("aria-label", `对 ${label || pkg} 执行操作`);
+      more.addEventListener("click", (event) => {
+        event.stopPropagation();
+        toggleAppMenu(card, pkg, label);
+      });
+
+      card.append(main, more);
+      list.appendChild(card);
+    });
+
+    if (missing > 0 && appRetries < 6) {
+      appRetries += 1;
+      setTimeout(loadApps, 8000);
+    }
+  } catch (err) {
+    $("appCount").textContent = "";
+    toast(err.message, true);
+  }
+}
+
+function closeAppMenus() {
+  document.querySelectorAll(".app-menu").forEach((menu) => menu.remove());
+}
+
+function toggleAppMenu(card, pkg, label) {
+  const existing = card.querySelector(".app-menu");
+  closeAppMenus();
+  if (existing) return;
+
+  const name = label || pkg;
+  const menu = document.createElement("div");
+  menu.className = "app-menu";
+  [
+    ["停用", "enable?enabled=false", `停用 ${name}？它不会出现在电视桌面上。`],
+    ["清数据", "clear", `清除 ${name} 的全部数据？`],
+    ["卸载", "uninstall", `从电视卸载 ${name}？`],
+  ].forEach(([text, action, question]) => {
+    const btn = document.createElement("button");
+    btn.className = "key small";
+    btn.textContent = text;
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeAppMenus();
+      if (!window.confirm(question)) return;
+      runAppAction(pkg, action, `${text} ${name}`);
+    });
+    menu.appendChild(btn);
+  });
+  card.appendChild(menu);
+}
+
+async function runAppAction(pkg, action, label) {
+  try {
+    const result = await api(`/api/apps/${encodeURIComponent(pkg)}/${action}`, {
+      method: "POST",
+    });
+    if (!result.ok) throw new Error(result.output || "设备没有确认操作结果");
+    toast(`${label} 成功`);
+    loadApps();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+document.addEventListener("click", closeAppMenus);
+
+// ---------- install -------------------------------------------------------
+const dropzone = $("dropzone");
+const apkInput = $("apkInput");
+
+const JOB_LABEL = {
+  pending: "已排队",
+  running: "正在安装",
+  done: "安装成功",
+  failed: "安装失败",
+};
+let jobsBusy = false;
+let jobsTimer;
+
+async function loadInstallJobs() {
+  if (activePane !== "apps" || document.hidden || jobsBusy) return;
+  clearTimeout(jobsTimer);
+  jobsBusy = true;
+  const list = $("installJobs");
+  const note = $("installJobsNote");
+  try {
+    const { jobs } = await api("/api/jobs");
+    list.replaceChildren(...jobs.map((job) => {
+      const row = document.createElement("li");
+      const summary = document.createElement("div");
+      summary.textContent = `#${job.id} · ${job.payload?.name || "APK"} · ${JOB_LABEL[job.status] || job.status}`;
+      row.append(summary);
+      const detail = document.createElement("div");
+      detail.className = "note";
+      const time = new Date(job.updated_at * 1000).toLocaleString();
+      const extra = job.error || job.warning;
+      detail.textContent = extra ? `${time} · ${extra}` : time;
+      row.append(detail);
+      return row;
+    }));
+    note.textContent = jobs.length ? "" : "暂无排队记录";
+  } catch (err) {
+    note.textContent = `获取安装记录失败：${err.message}`;
+  } finally {
+    jobsBusy = false;
+    if (activePane === "apps" && !document.hidden) {
+      jobsTimer = setTimeout(loadInstallJobs, 5000);
+    }
+  }
+}
+
+document.addEventListener("visibilitychange", loadInstallJobs);
+
+function pickFile(file) {
+  if (!file || installing) return;
+  if (!file.name.toLowerCase().endsWith(".apk")) {
+    toast("只支持 .apk 文件", true);
+    return;
+  }
+  apkFile = file;
+  $("fileName").textContent = file.name;
+  $("fileSize").textContent = humanSize(file.size);
+  $("fileRow").hidden = false;
+  $("installResult").innerHTML = "";
+  $("progressWrap").hidden = true;
+  $("progressBar").style.width = "0%";
+  $("queueOpt").hidden = online;
+}
+
+function clearFile() {
+  apkFile = null;
+  apkInput.value = "";
+  $("fileRow").hidden = true;
+  $("progressWrap").hidden = true;
+  $("queueOpt").hidden = true;
+}
+
+function installFailed(message) {
+  $("installResult").innerHTML =
+    `<div class="line"><span class="mark bad">✗</span><span>${escapeHtml(message)}</span></div>`;
+  $("progressWrap").hidden = true;
+}
+
+let trackTimer = null;
+
+function trackJob(jobId) {
+  clearTimeout(trackTimer);
+  const started = Date.now();
+  const target = $("installResult");
+
+  const tick = async () => {
+    if (Date.now() - started > 5 * 60 * 1000) {
+      installing = false;
+      $("installBtn").disabled = false;
+      $("clearBtn").disabled = false;
+      installFailed("任务超时，请到排队记录里查看结果");
+      return;
+    }
+    try {
+      const { jobs } = await api("/api/jobs?limit=50");
+      const job = jobs.find((item) => item.id === jobId);
+      if (!job) {
+        installing = false;
+        $("installBtn").disabled = false;
+        $("clearBtn").disabled = false;
+        installFailed(`任务 #${jobId} 已不存在`);
+        return;
+      }
+      const seconds = Math.round((Date.now() - started) / 1000);
+      const label = JOB_LABEL[job.status] || job.status;
+      target.innerHTML =
+        `<div class="line"><span class="mark">·</span>` +
+        `<span>#${job.id} ${escapeHtml(label)}（${seconds}s）</span></div>` +
+        (job.error ? `<div class="warn">${escapeHtml(job.error)}</div>` : "") +
+        (job.warning ? `<div class="warn">${escapeHtml(job.warning)}</div>` : "");
+      if (job.status === "done" || job.status === "failed") {
+        installing = false;
+        $("installBtn").disabled = false;
+        $("clearBtn").disabled = false;
+        $("progressWrap").hidden = true;
+        if (job.status === "done") {
+          toast(job.warning ? "安装完成，但安装器未恢复" : "安装完成", !!job.warning);
+          clearFile();
+          loadApps();
+        } else {
+          toast("安装失败", true);
+          loadInstallJobs();
+        }
+        return;
+      }
+      trackTimer = setTimeout(tick, 2000);
+    } catch {
+      trackTimer = setTimeout(tick, 4000);
+    }
+  };
+  tick();
+}
+
+function installApk() {
+  if (!apkFile || installing) return;
+  const queue = !online && $("queueChk").checked;
+
+  installing = true;
+  $("installBtn").disabled = true;
+  $("clearBtn").disabled = true;
+  $("progressWrap").hidden = false;
+  $("progressBar").style.width = "0%";
+  $("installResult").innerHTML =
+    `<div class="line"><span class="mark">·</span><span>正在上传…</span></div>`;
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", withToken(`/api/install${queue ? "?queue=true" : ""}`));
+
+  xhr.upload.onprogress = (event) => {
+    if (event.lengthComputable) {
+      $("progressBar").style.width = `${((event.loaded / event.total) * 100).toFixed(1)}%`;
+    }
+  };
+  xhr.upload.onload = () => {
+    $("installResult").innerHTML =
+      `<div class="line"><span class="mark">·</span><span>上传完成，等待电视执行…</span></div>`;
+  };
+  xhr.onload = () => {
+    let body = {};
+    try {
+      body = JSON.parse(xhr.responseText);
+    } catch {
+      body = {};
+    }
+    if (xhr.status === 200 && body.queued && body.job_id) {
+      $("progressBar").style.width = "100%";
+      $("installResult").innerHTML =
+        `<div class="line"><span class="mark">·</span><span>#${body.job_id} 已入队，开始安装…</span></div>`;
+      toast(`已入队（#${body.job_id}）`);
+      trackJob(body.job_id);
+      return;
+    }
+    installing = false;
+    $("installBtn").disabled = false;
+    $("clearBtn").disabled = false;
+    installFailed(body.detail || (xhr.status === 200 ? "无法确认安装结果" : `HTTP ${xhr.status}`));
+  };
+  xhr.onerror = () => {
+    installing = false;
+    $("installBtn").disabled = false;
+    $("clearBtn").disabled = false;
+    installFailed("上传失败，检查网络或容器状态");
+  };
+
+  const form = new FormData();
+  form.append("file", apkFile);
+  xhr.send(form);
+}
+
+dropzone.addEventListener("click", () => apkInput.click());
+apkInput.addEventListener("change", () => pickFile(apkInput.files[0]));
+["dragenter", "dragover"].forEach((name) =>
+  dropzone.addEventListener(name, (event) => {
+    event.preventDefault();
+    dropzone.classList.add("over");
+  })
+);
+["dragleave", "drop"].forEach((name) =>
+  dropzone.addEventListener(name, (event) => {
+    event.preventDefault();
+    dropzone.classList.remove("over");
+  })
+);
+dropzone.addEventListener("drop", (event) => pickFile(event.dataTransfer.files[0]));
+$("installBtn").addEventListener("click", installApk);
+$("clearBtn").addEventListener("click", clearFile);
+
+// ---------- updates -------------------------------------------------------
+const deliveryLabels = {
+  downloading: "正在下载到宿主机", cached: "已缓存，待手动安装",
+  waiting_tv: "已缓存，等待电视上线", queued: "已排队，等待安装",
+  installing: "正在安装", done: "已完成", failed: "更新失败",
+};
+
+function sourceStatus(source) {
+  if (!source.enabled) return `<span class="tag">已停用</span>`;
+  const delivery = source.delivery;
+  if (delivery && deliveryLabels[delivery.state] &&
+      (delivery.state !== "done" || (!source.update_available && delivery.version === source.latest))) {
+    return `<span class="${delivery.state === "failed" ? "err" : "ver"}">${deliveryLabels[delivery.state]}</span>`;
+  }
+  if (source.error) return `<span class="err">检查失败</span>`;
+
+  // The version shown may come from the last successful read rather than a
+  // live one; say so inline instead of refusing to judge.
+  const stale = source.installed_stale === true;
+  const hint = stale ? ` <span class="src-hint">按上次读数</span>` : "";
+  if (source.update_available) return `<span class="new">有新版本</span>${hint}`;
+  if (source.latest) return `<span>已是最新</span>${hint}`;
+  return `<span>未检查</span>`;
+}
+
+function renderSource(source) {
+  const name = source.label || source.package;
+  const github = source.kind === "github";
+  const current = github ? source.installed_tag || source.installed : source.installed;
+  const versions = [`<span class="ver">${escapeHtml(current || "未安装")}</span>`];
+  const target = github ? source.latest : source.apk_version || source.latest;
+  if (target && target !== current) {
+    versions.push(`<span class="arrow">→</span>`);
+    versions.push(
+      `<span class="${source.update_available ? "new" : "ver"}">${escapeHtml(target)}</span>`
+    );
+  }
+  if (github && source.installed && source.installed_tag && source.installed !== source.installed_tag) {
+    versions.push(`<span class="src-hint">电视版本 ${escapeHtml(source.installed)}</span>`);
+  } else if (!github && source.apk_version && source.apk_version !== source.latest) {
+    versions.push(`<span class="src-hint">发布标签 ${escapeHtml(source.latest)}</span>`);
+  }
+  // Two separate labels: the source type is always shown, and auto-install is
+  // an extra badge. Merging them into one slot read as "this source is of type
+  // automatic, the others are github".
+  const tags = [`<span class="tag">${escapeHtml(source.kind)}</span>`];
+  if (source.auto_install) {
+    tags.push(`<span class="tag on" title="检测到新版本会自动安装">自动装</span>`);
+  }
+
+  const actions = [];
+  const state = source.delivery?.state;
+  if ((source.update_available || state === "cached" || state === "failed") && source.enabled &&
+      !["downloading", "waiting_tv", "queued", "installing"].includes(state)) {
+    const action = state === "failed" ? "重试" : state === "cached" ? "安装缓存" : "更新";
+    actions.push(
+      `<button class="key small primary" data-act="install" data-id="${source.id}">${action}</button>`
+    );
+  }
+  actions.push(`<button class="key small" data-act="check" data-id="${source.id}">检查</button>`);
+  actions.push(
+    `<button class="key small ghost" data-act="delete" data-id="${source.id}">删除</button>`
+  );
+
+  const error = [source.delivery?.error, source.error].filter(Boolean).join(" · ");
+  const errLine = error ? `<div class="src-err">${escapeHtml(error)}</div>` : "";
+  const warning = source.delivery?.warning;
+  const warnLine = warning ? `<div class="src-warn">${escapeHtml(warning)}</div>` : "";
+
+  return (
+    `<div class="src-row">` +
+    `<div class="src-main">` +
+    `<div class="src-name">${escapeHtml(name)} ${tags.join(" ")}</div>` +
+    `<div class="src-meta">${versions.join("")} · ${sourceStatus(source)}</div>` +
+    errLine +
+    warnLine +
+    `</div>` +
+    `<div class="src-actions">${actions.join("")}</div>` +
+    `</div>`
+  );
+}
+
+let rateTimer = null;
+
+function renderRateBanner(rate) {
+  const banner = $("rateBanner");
+  const tab = document.querySelector('.tab[data-pane="updates"]');
+  if (!rate || !rate.limited) {
+    banner.hidden = true;
+    if (tab) tab.classList.remove("alert");
+    clearTimeout(rateTimer);
+    rateTimer = null;
+    return;
+  }
+  const reset = new Date(rate.reset_at * 1000);
+  const when = reset.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  const minutes = Math.max(1, Math.round(rate.retry_in_seconds / 60));
+  banner.hidden = false;
+  banner.innerHTML =
+    `<span>⏳</span><span>GitHub 接口配额已用完，<strong>${escapeHtml(when)}</strong>` +
+    `（约 ${minutes} 分钟后）自动恢复。期间检查全部会失败，但已安装的应用不受影响。<br>` +
+    `当前使用匿名调用（60 次/小时）；在 <code>.env</code> 里配置 ` +
+    `<code>TVAGENT_GITHUB_TOKEN</code> 可提升到 5000 次/小时。</span>`;
+  if (tab) tab.classList.add("alert");
+
+  // Re-poll so the banner clears itself once the window rolls over.
+  clearTimeout(rateTimer);
+  rateTimer = setTimeout(loadSources, 60000);
+}
+
+let subscribedPackages = new Set();
+let sourcesLoading = false;
+setInterval(() => {
+  if (activePane === "updates" && !document.hidden && !sourcesLoading) loadSources();
+}, 5000);
+
+// Fill the package picker from the installed app list. Typing still works, so
+// an app that is not installed yet can be subscribed ahead of time.
+async function loadPkgOptions() {
+  const list = $("pkgOptions");
+  if (!list) return;
+  try {
+    const { apps } = await api("/api/apps");
+    list.innerHTML = apps
+      .map(
+        (app) =>
+          `<option value="${escapeHtml(app.package)}" label="${escapeHtml(
+            app.label || app.package
+          )}"></option>`
+      )
+      .join("");
+  } catch {
+    /* the datalist is a convenience; manual entry still works */
+  }
+}
+
+async function loadSources() {
+  if (sourcesLoading) return;
+  sourcesLoading = true;
+  try {
+    const { sources, rate_limit: rateLimit } = await api("/api/sources");
+    subscribedPackages = new Set(sources.map((item) => item.package));
+    renderRateBanner(rateLimit);
+    if (!sources.length) {
+      $("sourceList").innerHTML =
+        '<div class="empty">还没有订阅源，展开下面的「添加订阅源」。</div>';
+      return;
+    }
+    $("sourceList").innerHTML = sources.map(renderSource).join("");
+    $("sourceList").querySelectorAll("[data-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = Number(btn.dataset.id);
+        if (btn.dataset.act === "check") checkSource(id, btn);
+        else if (btn.dataset.act === "install") installSource(id, btn);
+        else deleteSource(id);
+      });
+    });
+  } catch (err) {
+    $("sourceList").innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+  } finally {
+    sourcesLoading = false;
+  }
+}
+
+async function checkSource(id, btn) {
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "检查中…";
+  try {
+    const result = await api(`/api/sources/${id}/check`, { method: "POST" });
+    if (result.error) toast(result.error, true);
+    else if (result.unknown) toast("已按上次记录检查，电视上线后核对版本");
+    else if (result.update_available) {
+      const target = result.kind === "github" ? result.latest : result.apk_version || result.latest;
+      toast(`可更新到 ${target}`);
+    }
+    else toast("已是最新");
+    await loadSources();
+  } catch (err) {
+    toast(err.message, true);
+    btn.disabled = false;
+    btn.textContent = original;
+  }
+}
+
+async function installSource(id, btn) {
+  btn.disabled = true;
+  btn.textContent = "更新中…";
+  try {
+    const result = await api(`/api/sources/${id}/install`, { method: "POST" });
+    if (result.queued) toast("已缓存，等待安装");
+    else if (result.already_current) toast("已是最新");
+    else toast(`已完成，设备版本 ${result.installed}`);
+    await loadSources();
+  } catch (err) {
+    toast(err.message, true);
+    await loadSources();
+  }
+}
+
+async function deleteSource(id) {
+  if (!confirm("删除这个订阅源？不影响已安装的应用。")) return;
+  try {
+    await api(`/api/sources/${id}`, { method: "DELETE" });
+    toast("已删除");
+    await loadSources();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+$("checkAllBtn").addEventListener("click", async (event) => {
+  const btn = event.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "检查中…";
+  try {
+    const { results } = await api("/api/sources/check", { method: "POST" });
+    const pending = results.filter((item) => item.update_available).length;
+    toast(pending ? `${pending} 个应用有更新` : "全部已是最新");
+    await loadSources();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "检查全部";
+  }
+});
+
+$("addSourceForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const body = {
+    package: $("srcPkg").value.trim(),
+    kind: $("srcKind").value,
+    spec: $("srcSpec").value.trim(),
+    asset_pattern: $("srcPattern").value.trim(),
+    auto_install: $("srcAuto").checked,
+  };
+  try {
+    if (subscribedPackages.has(body.package)) {
+      toast("这个应用已经在订阅列表里了", true);
+      return;
+    }
+    const { id } = await api("/api/sources", { method: "POST", body: JSON.stringify(body) });
+    event.target.reset();
+    toast("已添加，正在检查…");
+    await api(`/api/sources/${id}/check`, { method: "POST" });
+    await loadSources();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+// ---------- device / diagnosis -------------------------------------------
+async function loadDeviceInfo() {
+  const line = $("devLine");
+  try {
+    const info = await api("/api/device");
+    const abi = info.abi || "arm64-v8a";
+    if (line) {
+      line.innerHTML =
+        `<span>本机 ${escapeHtml(info.model || "未知机型")} · Android ${escapeHtml(
+          info.android || "?"
+        )} · ${escapeHtml(abi)}</span><br>` +
+        `<span>留空即按 <b>${escapeHtml(abi)}</b> 自动挑包</span>`;
+    }
+    if (activePane === "system") {
+      const probe = info.probe || {};
+      renderKv($("deviceInfo"), [
+        ["IP", `${info.ip}:${info.port}`],
+        ["机型", info.model],
+        ["系统", info.android ? `Android ${info.android}` : null],
+        ["ABI", info.abi],
+        ["ABI 列表", (info.abilist || []).join(", ")],
+        ["本次在线", humanDuration(probe.online_seconds)],
+        ["离线次数", String(probe.offline_count ?? 0)],
+        [
+          "最后离线",
+          probe.last_offline_at
+            ? new Date(probe.last_offline_at * 1000).toLocaleString()
+            : null,
+        ],
+      ]);
+    }
+  } catch (err) {
+    if (line) line.textContent = `本机信息读取失败：${err.message}`;
+  }
+}
+
+let logTimer = null;
+
+async function loadLogTail() {
+  if (activePane !== "system" || document.hidden) return;
+  clearTimeout(logTimer);
+  try {
+    const { lines } = await api("/api/logs/tail?lines=200");
+    const box = $("logTail");
+    box.textContent = lines.length ? lines.join("\n") : "（暂无日志）";
+    box.scrollTop = box.scrollHeight;
+  } catch (err) {
+    $("logTail").textContent = `读取失败：${err.message}`;
+  }
+  if ($("logAuto").checked && activePane === "system" && !document.hidden) {
+    logTimer = setTimeout(loadLogTail, 5000);
+  }
+}
+
+async function loadSleep() {
+  try {
+    const { sleep_at: sleepAt } = await api("/api/schedule");
+    $("sleepAt").value = sleepAt || "";
+    $("sleepNote").textContent = sleepAt
+      ? `每天 ${sleepAt} 发送待机；待机后电视断网，无法远程唤醒。`
+      : "未启用。到点只发 SLEEP；待机后电视断网，无法远程唤醒。";
+  } catch (err) {
+    $("sleepNote").textContent = `读取失败：${err.message}`;
+  }
+}
+
+async function saveSleep() {
+  const btn = $("sleepSave");
+  btn.disabled = true;
+  try {
+    const { sleep_at: sleepAt } = await api("/api/schedule", {
+      method: "PUT",
+      body: JSON.stringify({ sleep_at: $("sleepAt").value }),
+    });
+    toast(sleepAt ? `已设为每天 ${sleepAt} 待机` : "已取消定时待机");
+    await loadSleep();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("logBtn").addEventListener("click", loadLogTail);
+$("logAuto").addEventListener("change", () => {
+  if ($("logAuto").checked) loadLogTail();
+  else clearTimeout(logTimer);
+});
+$("sleepSave").addEventListener("click", saveSleep);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && activePane === "system") loadLogTail();
+});
+
+function renderDiagnosis(diag) {
+  const rows = diag.checks
+    .map(
+      (check) =>
+        `<div class="diag-row"><span class="mark ${check.ok ? "ok" : "bad"}">${check.ok ? "✓" : "✗"}</span>` +
+        `<span class="lbl">${escapeHtml(check.label)}</span>` +
+        `<span class="detail">${escapeHtml(check.detail)}</span></div>`
+    )
+    .join("");
+  const verdict =
+    `<div class="diag-verdict ${diag.healthy ? "good" : "bad"}">${escapeHtml(diag.verdict)}</div>`;
+  $("diagRows").innerHTML = rows + verdict;
+
+  const repairBtn = $("repairBtn");
+  repairBtn.hidden = !diag.can_repair;
+  repairBtn.disabled = false;
+  repairBtn.textContent = "一键修复";
+  $("diagHint").textContent = diag.hint || "";
+}
+
+async function runDiagnose() {
+  $("diagRows").innerHTML = '<div class="diag-row"><span class="detail">检测中…</span></div>';
+  $("repairBtn").hidden = true;
+  $("diagHint").textContent = "";
+  try {
+    renderDiagnosis(await api("/api/diagnose"));
+  } catch (err) {
+    $("diagRows").innerHTML =
+      `<div class="diag-row"><span class="mark bad">✗</span><span>${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+async function runRepair() {
+  const btn = $("repairBtn");
+  btn.disabled = true;
+  btn.textContent = "修复中…";
+  $("diagHint").textContent = "正在调用宿主机的 tv_connect.sh…";
+  try {
+    const result = await api("/api/repair", { method: "POST" });
+    renderDiagnosis(result.diagnosis);
+    const scriptNote = result.script_output ? `脚本输出：${result.script_output}` : "";
+    toast(result.fixed ? "连接已恢复" : scriptNote || "修复未生效，请查看诊断结果");
+    refreshStatus();
+    loadDeviceInfo();
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "一键修复";
+    $("diagHint").textContent = err.message;
+    toast(err.message, true);
+  }
+}
+
+$("diagBtn").addEventListener("click", runDiagnose);
+$("repairBtn").addEventListener("click", runRepair);
+
+// ---------- boot ----------------------------------------------------------
+// `?tab=updates` wins over the remembered pane so a link can deep-link.
+const savedPane = params.get("tab") || localStorage.getItem("tvagent.pane") || "remote";
+
+function showGate() {
+  $("gate").hidden = false;
+  $("gateInput").focus();
+}
+
+$("gateBtn").addEventListener("click", () => {
+  const value = $("gateInput").value.trim();
+  if (!value) return;
+  localStorage.setItem("tvagent.token", value);
+  location.reload();
+});
+
+$("gateInput").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") $("gateBtn").click();
+});
+
+(async function boot() {
+  // A home-screen app on iOS gets its own storage, so the token saved in Safari
+  // does not carry over. Ask for it once instead of showing a wall of 401s.
+  if (!token) {
+    try {
+      const probe = await fetch("/api/health");
+      if (probe.status === 401) {
+        showGate();
+        return;
+      }
+    } catch {
+      /* network trouble is not an auth problem; let the normal flow report it */
+    }
+  }
+
+  switchPane(savedPane);
+  document.addEventListener("visibilitychange", syncStatusVisibility);
+  syncStatusVisibility();
+  // Always fetch sources once: the rate-limit banner and the tab dot need to be
+  // correct even when the user is not on that pane.
+  loadSources();
+  loadPkgOptions();
+  loadDeviceInfo();
+})();

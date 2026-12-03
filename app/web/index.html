@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121212">
+<!-- Installed to the home screen, this runs standalone on iOS. -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="tvagent">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon.png">
+<link rel="manifest" href="/manifest.json">
+<title>tvagent</title>
+<script>
+  // Applied before the stylesheet loads so the first paint is already correct.
+  (function () {
+    var mode = localStorage.getItem("tvagent.theme") || "auto";
+    var light =
+      mode === "light" ||
+      (mode === "auto" && window.matchMedia("(prefers-color-scheme: light)").matches);
+    document.documentElement.dataset.theme = light ? "light" : "dark";
+  })();
+</script>
+<link rel="stylesheet" href="/style.css?v=0.2.0">
+</head>
+<body>
+<header class="topbar">
+  <span class="brand">tvagent</span>
+  <span class="status" id="statusPill">
+    <i class="dot"></i>
+    <span id="stateText">连接中</span>
+  </span>
+  <span class="meta" id="metaText">—</span>
+  <button class="icon-btn" id="themeBtn" title="主题：跟随系统" aria-label="切换主题">◐</button>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button class="tab is-active" data-pane="remote">遥控</button>
+  <button class="tab" data-pane="apps">应用</button>
+  <button class="tab" data-pane="updates">更新</button>
+  <button class="tab" data-pane="system">系统</button>
+</nav>
+
+<main>
+  <section class="pane is-active" data-pane="remote">
+    <div class="screen" id="screenCard">
+      <img id="shot" alt="电视画面">
+      <div class="overlay" id="overlay">
+        <button class="btn-shot" id="shotBtn">截取画面</button>
+        <p class="overlay-note" id="shotNote">点了才抓，不自动刷新</p>
+      </div>
+      <span class="reshot">点击重新截取</span>
+    </div>
+
+    <div class="card pad">
+      <div class="row row-2">
+        <button class="key danger" data-key="power">电源</button>
+        <button class="key" data-key="play_pause">播放 / 暂停</button>
+      </div>
+
+      <div class="dpad">
+        <button class="key up" data-key="up">▲</button>
+        <button class="key left" data-key="left">◀</button>
+        <button class="key ok" data-key="ok">OK</button>
+        <button class="key right" data-key="right">▶</button>
+        <button class="key down" data-key="down">▼</button>
+      </div>
+
+      <div class="row row-3">
+        <button class="key" data-key="back">返回</button>
+        <button class="key" data-key="home">主页</button>
+        <button class="key" data-key="menu">菜单</button>
+      </div>
+      <div class="row row-3">
+        <button class="key" data-key="vol_down">音量 −</button>
+        <button class="key" data-key="mute">静音</button>
+        <button class="key" data-key="vol_up">音量 +</button>
+      </div>
+
+      <form class="typebar" id="typeForm">
+        <input id="typeInput" placeholder="向电视输入文字（仅 ASCII）" autocomplete="off">
+        <button class="key" type="submit">发送</button>
+      </form>
+    </div>
+  </section>
+
+  <section class="pane" data-pane="apps" hidden>
+    <div class="card">
+      <div class="card-head"><h3>安装 APK</h3></div>
+      <div class="dropzone" id="dropzone">
+        <input type="file" id="apkInput" accept=".apk,application/vnd.android.package-archive" hidden>
+        <div class="dz-title">拖入 APK 或点击选择</div>
+        <div class="dz-sub">自动绕过 TCL 签名校验，装完恢复安装器</div>
+      </div>
+
+      <div class="file-row" id="fileRow" hidden>
+        <span class="fname" id="fileName"></span>
+        <span class="fsize" id="fileSize"></span>
+        <label class="qopt" id="queueOpt" hidden>
+          <input type="checkbox" id="queueChk"> 离线时排队
+        </label>
+        <button class="key primary" id="installBtn">安装</button>
+        <button class="key ghost" id="clearBtn">取消</button>
+      </div>
+
+      <div class="progress" id="progressWrap" hidden><div class="bar" id="progressBar"></div></div>
+      <div class="result" id="installResult" aria-live="polite"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>排队安装记录</h3></div>
+      <div class="result">
+        <div class="note" id="installJobsNote" role="status"></div>
+        <ul id="installJobs" class="install-jobs"></ul>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>已装应用</h3>
+        <span class="count" id="appCount"></span>
+      </div>
+      <div class="grid" id="appList"></div>
+    </div>
+  </section>
+
+  <section class="pane" data-pane="updates" hidden>
+    <div class="banner" id="rateBanner" hidden></div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>应用更新</h3>
+        <button class="key small" id="checkAllBtn">检查全部</button>
+      </div>
+      <div class="src-list" id="sourceList"></div>
+
+      <details class="add-src">
+        <summary>添加订阅源</summary>
+        <div class="dev-line" id="devLine">正在读取本机信息…</div>
+        <form id="addSourceForm">
+          <input id="srcPkg" list="pkgOptions" placeholder="选择或输入包名" required autocomplete="off">
+          <datalist id="pkgOptions"></datalist>
+          <select id="srcKind">
+            <option value="github">GitHub</option>
+            <option value="json">JSON 接口</option>
+            <option value="url">直链</option>
+          </select>
+          <input id="srcSpec" placeholder="owner/repo、JSON 地址或 APK 直链" required>
+          <input id="srcPattern" placeholder="留空：按本机 ABI 自动选">
+          <label class="qopt"><input type="checkbox" id="srcAuto"> 检测到就自动装</label>
+          <button class="key primary" type="submit">添加</button>
+        </form>
+        <div class="form-note">
+          「asset 正则」留空时按本机 ABI 自动挑包（<code>arm64-v8a</code>、<code>arm64v8</code>
+          两种写法都认）。只有上游把一个版本拆成多个<b>不带 ABI 标识</b>的变体时才需要填 ——
+          比如 Aerial 的 <code>aerial-standard / aerial-lite / aerial-guard</code>，
+          这时填的是变体名 <code>standard</code>，不是 ABI。
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section class="pane" data-pane="system" hidden>
+    <div class="card">
+      <div class="card-head">
+        <h3>连接诊断</h3>
+        <button class="key small" id="diagBtn">重新检测</button>
+      </div>
+      <div class="diag-rows" id="diagRows"></div>
+      <div class="diag-foot">
+        <button class="key primary" id="repairBtn" hidden>一键修复</button>
+        <span class="diag-hint" id="diagHint"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>设备</h3></div>
+      <dl class="kv" id="deviceInfo"></dl>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>实时状态</h3></div>
+      <dl class="kv" id="statusDetail"></dl>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>实时日志</h3>
+        <label class="qopt"><input type="checkbox" id="logAuto" checked> 自动刷新</label>
+        <button class="key small" id="logBtn">刷新</button>
+      </div>
+      <pre class="log-tail" id="logTail">打开此页时读取最近 200 行</pre>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>定时待机</h3></div>
+      <div class="time-row">
+        <input type="time" id="sleepAt">
+        <button class="key primary" id="sleepSave">保存</button>
+      </div>
+      <div class="note" id="sleepNote">到点只发 SLEEP；待机后电视断网，无法远程唤醒。</div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<div class="gate" id="gate" hidden>
+  <div class="gate-box">
+    <h2>需要访问令牌</h2>
+    <p>
+      从浏览器的地址栏里找到 <code>token=</code> 后面那一段，粘贴到下面。
+      添加到主屏后存储是独立的，需要在这里重新授权一次。
+    </p>
+    <input id="gateInput" placeholder="粘贴 token" autocomplete="off" spellcheck="false">
+    <button class="key primary" id="gateBtn">进入</button>
+  </div>
+</div>
+
+<script src="/app.js?v=0.2.0"></script>
+</body>
+</html>
