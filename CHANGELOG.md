@@ -2,6 +2,15 @@
 
 本项目版本号以 `app/__init__.py` 的 `__version__` 为单一来源，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.3.2] - 2026-12-04
+
+### 修复
+- **兼容透明代理 Fake-IP 网段**：`validate_source_url()` 对公网域名经 DNS 解析返回的 `198.18.0.0/15`（OpenClash / Mihomo Fake-IP 池）放行，修复 `json`/`url` 订阅源在透明代理环境下被 SSRF 误杀的问题；字面量 IP 及回环、链路本地、RFC 1918 私网仍严格拦截。
+- **修复预发布版本阶段比较错误**：`parse_version()` 按 `dev < alpha < beta < pre < rc < 正式版` 区分权重，修复 `4.0.0-beta6` 升级到 `4.0.0-rc` 被误判为无需更新的问题。
+- **修复 `resume_transfers()` 陈旧快照竞态**：持锁后重新读取最新 `transfer` 状态，避免覆盖已终结的 `done`/`failed` 任务。
+
+---
+
 ## [0.3.1] - 2026-12-03
 
 ### 新增

@@ -40,10 +40,23 @@ def quote_arg(value: str) -> str:
     return quote(str(value))
 
 
-def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> bool:
-    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+# RFC 2544 benchmarking range, commonly used by transparent proxies (OpenClash /
+# Mihomo / Surge) as the Fake-IP pool for proxied public domains.
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _ip_is_blocked(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool,
+    allow_fake_ip: bool = False,
+) -> bool:
+    target = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+    if allow_fake_ip and isinstance(target, ipaddress.IPv4Address) and target in _FAKE_IP_NET:
+        return False
+    if target.is_loopback or target.is_link_local or target.is_unspecified or target.is_multicast:
         return True
-    if not allow_private and ip.is_private:
+    if not allow_private and target.is_private:
         return True
     return False
 
@@ -67,7 +80,7 @@ def validate_source_url(url: str, *, allow_private: bool = False, resolve_dns: b
         ip = None
 
     if ip is not None:
-        if _ip_is_blocked(ip, allow_private=allow_private):
+        if _ip_is_blocked(ip, allow_private=allow_private, allow_fake_ip=False):
             raise ValueError(f"source URL host is not allowed: {host}")
     elif resolve_dns:
         try:
@@ -80,7 +93,7 @@ def validate_source_url(url: str, *, allow_private: bool = False, resolve_dns: b
                 resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
             except ValueError:
                 continue
-            if _ip_is_blocked(resolved_ip, allow_private=allow_private):
+            if _ip_is_blocked(resolved_ip, allow_private=allow_private, allow_fake_ip=True):
                 raise ValueError(f"source URL resolves to a blocked address: {addr}")
 
     return value

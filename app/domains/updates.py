@@ -36,6 +36,13 @@ log = logging.getLogger("tvagent.updates")
 
 _VERSION_NUMBERS = re.compile(r"\d+")
 _PRERELEASE = re.compile(r"[-_.]?(alpha|beta|rc|pre|dev)[-_.]?(\d*)", re.IGNORECASE)
+_PRERELEASE_RANK = {
+    "dev": -5,
+    "alpha": -4,
+    "beta": -3,
+    "pre": -2,
+    "rc": -1,
+}
 _VERSION_NAME = re.compile(r"versionName=(\S+)")
 
 
@@ -50,9 +57,10 @@ def parse_version(text: str | None) -> tuple[int, ...]:
     if not numbers:
         return ()
     if tail:
-        # Encode as (…, -1, sequence): below the final release, but rc3 > rc2.
+        # Encode as (…, stage_rank, sequence): dev < alpha < beta < pre < rc < final (0).
+        rank = _PRERELEASE_RANK.get(tail.group(1).lower(), -1)
         seq = tail.group(2)
-        return numbers + (-1, int(seq) if seq else 0)
+        return numbers + (rank, int(seq) if seq else 0)
     return numbers
 
 
@@ -1032,10 +1040,13 @@ class Updater:
         }
 
     async def resume_transfers(self) -> None:
-        for sid, transfer in (await self._store.transfers()).items():
-            if transfer["state"] not in ("ready", "downloading", "installing") or self.lock(sid).locked():
+        for sid, snapshot in (await self._store.transfers()).items():
+            if snapshot["state"] not in ("ready", "downloading", "installing") or self.lock(sid).locked():
                 continue
             async with self.lock(sid):
+                transfer = (await self._store.transfers()).get(sid)
+                if not transfer or transfer["state"] not in ("ready", "downloading", "installing"):
+                    continue
                 source = await self._store.get_source(sid)
                 if not source or not source["enabled"]:
                     continue
@@ -1045,7 +1056,13 @@ class Updater:
                 try:
                     if transfer["state"] == "downloading" or not self._cache(sid).is_file():
                         await self._prepare(source, transfer, requested=bool(transfer["requested"]))
-                    if self._probe.state.online and (source["auto_install"] or transfer["requested"]):
+                    transfer = (await self._store.transfers()).get(sid)
+                    if (
+                        self._probe.state.online
+                        and transfer
+                        and transfer["state"] == "ready"
+                        and (source["auto_install"] or transfer["requested"])
+                    ):
                         await self._apply(source)
                 except Exception as exc:
                     log.warning("subscription %s: %s", sid, exc)

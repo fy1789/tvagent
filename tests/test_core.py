@@ -40,6 +40,13 @@ class VersionTests(unittest.TestCase):
         self.assertTrue(has_update("3.2.1", "3.2.1-rc2"))
         self.assertFalse(has_update("3.2.1-rc2", "3.2.1"))
         self.assertTrue(has_update("3.2.1-rc3", "3.2.1-rc2"))
+        # Stage order: dev < alpha < beta < pre < rc < final
+        self.assertTrue(has_update("AfuseKtV-4.0.0-rc", "AfuseKtV-4.0.0-beta6"))
+        self.assertFalse(has_update("AfuseKtV-4.0.0-beta6", "AfuseKtV-4.0.0-rc"))
+        self.assertTrue(has_update("4.0.0-beta1", "4.0.0-alpha9"))
+        self.assertTrue(has_update("4.0.0-alpha1", "4.0.0-dev9"))
+        self.assertTrue(has_update("4.0.0-rc", "4.0.0-pre5"))
+        self.assertTrue(has_update("4.0.0", "4.0.0-rc"))
 
     def test_segment_wise_comparison(self) -> None:
         self.assertTrue(has_update("32.71s", "32.68"))

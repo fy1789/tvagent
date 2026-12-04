@@ -22,7 +22,7 @@ Authorization: Bearer <token>
   "ok": true,
   "adb_server": true,
   "device": { "online": true, "adb_state": "device", "reason": "tcp open", ... },
-  "version": "0.3.1"
+  "version": "0.3.2"
 }
 ```
 

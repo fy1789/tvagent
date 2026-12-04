@@ -107,6 +107,24 @@ class Phase2Tests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             validate_source_url("http://169.254.1.1/a.json", allow_private=True)
 
+        # Literal 198.18.x.x is still rejected, while DNS-resolved Fake-IP (OpenClash/Mihomo) is allowed.
+        with self.assertRaises(ValueError):
+            validate_source_url("https://198.18.0.159/releases.json", allow_private=False)
+        with patch(
+            "app.adblink.safe.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("198.18.0.159", 443))],
+        ):
+            self.assertEqual(
+                validate_source_url("https://aliiptv.com/releases.json", allow_private=False, resolve_dns=True),
+                "https://aliiptv.com/releases.json",
+            )
+        with patch(
+            "app.adblink.safe.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("192.168.31.19", 443))],
+        ):
+            with self.assertRaises(ValueError):
+                validate_source_url("https://lan.example/releases.json", allow_private=False, resolve_dns=True)
+
     async def test_local_readonly_verbs_do_not_block_on_device_lock(self) -> None:
         self.assertIn("get-state", LOCAL_READONLY_VERBS)
         client = AdbClient(Settings())
@@ -360,6 +378,40 @@ class Phase2Tests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 pump._close()
+
+    async def test_resume_transfers_rechecks_state_after_acquiring_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(data_dir=Path(tmp))
+            settings.ensure_dirs()
+            store = Store(Path(tmp) / "state.db")
+            await store.open()
+            try:
+                probe = _MockProbe(True)
+                adb = _MockAdb()
+                updater = Updater(settings, adb, probe, store, Deployer(settings, adb, probe))
+                sid = await store.add_source("com.example.tv", "url", "https://example.com/a.apk", auto_install=True)
+                await store.record_check(sid, "1.2.0", "https://example.com/a.apk", "a.apk", None)
+                await store.start_transfer(sid, "1.2.0", "https://example.com/a.apk", requested=True)
+
+                # Simulate first transfers() snapshot seeing 'downloading', while by the time lock is acquired it is 'done'.
+                stale_snapshot = await store.transfers()
+                await store.complete_transfer(sid, "1.2.0")
+                fresh_snapshot = await store.transfers()
+
+                dl_mock = AsyncMock()
+                apply_mock = AsyncMock()
+                with (
+                    patch.object(store, "transfers", AsyncMock(side_effect=[stale_snapshot, fresh_snapshot])),
+                    patch.object(updater, "_download", dl_mock),
+                    patch.object(updater, "_apply", apply_mock),
+                ):
+                    await updater.resume_transfers()
+
+                dl_mock.assert_not_awaited()
+                apply_mock.assert_not_awaited()
+                await updater.stop()
+            finally:
+                await store.close()
 
 
 if __name__ == "__main__":
